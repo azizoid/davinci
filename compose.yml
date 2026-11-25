@@ -2,12 +2,12 @@ services:
   editor:
     build:
       context: .
+    env_file:
+      - .env
     working_dir: /workspace
     environment:
       PROJECT_ROOT: /workspace
       TRANSCRIBER: ${TRANSCRIBER:-elevenlabs}
-      ELEVENLABS_API_KEY: ${ELEVENLABS_API_KEY:-}
-      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
       LANGUAGE_CODE: ${LANGUAGE_CODE:-}
       EDITOR_PROVIDER: ${EDITOR_PROVIDER:-openai}
       EDITOR_MODEL: ${EDITOR_MODEL:-gpt-5.6}

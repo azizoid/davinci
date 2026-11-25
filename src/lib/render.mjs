@@ -1,0 +1,121 @@
+import { readdir, writeFile } from "node:fs/promises";
+import { basename, join } from "node:path";
+
+import { ensureDir, fileExists, run } from "./runtime.mjs";
+
+const MUSIC_EXTENSIONS = new Set([".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"]);
+const FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
+
+export async function discoverMusicTrack(workspacePath, explicitPath) {
+  if (explicitPath) {
+    if (!(await fileExists(explicitPath))) throw new Error(`Music track does not exist: ${explicitPath}`);
+    return explicitPath;
+  }
+
+  const musicDirectory = join(workspacePath, "work", "music");
+  await ensureDir(musicDirectory);
+  const entries = await readdir(musicDirectory, { withFileTypes: true });
+  const tracks = entries
+    .filter((entry) => entry.isFile())
+    .map((entry) => join(musicDirectory, entry.name))
+    .filter((path) => MUSIC_EXTENSIONS.has(path.slice(path.lastIndexOf(".")).toLowerCase()));
+  if (tracks.length > 1) {
+    throw new Error(`More than one music track is in ${musicDirectory}; pass --music with the track to use.`);
+  }
+  return tracks[0] || null;
+}
+
+export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, projectAssetsPath, musicPath }) {
+  const segments = plan.segments;
+  if (!segments.length) throw new Error("Cannot render a timeline without kept segments.");
+
+  await ensureDir(projectAssetsPath);
+  const argumentsList = ["-y", "-i", sourcePath];
+  if (musicPath) argumentsList.push("-stream_loop", "-1", "-i", musicPath);
+
+  const filterParts = [];
+  const framesPerSecond = probe.video.fps;
+  const chapterFiles = await writeChapterTitleFiles(plan.chapters || [], projectAssetsPath);
+  filterParts.push(
+    `[0:a:0]highpass=f=75,lowpass=f=15000,afftdn=nr=8:nf=-48:tn=1,` +
+    `acompressor=threshold=0.09:ratio=2.2:attack=20:release=220:makeup=1.2,` +
+    `asplit=${segments.length}${segments.map((_, index) => `[clean${index}]`).join("")}`,
+  );
+
+  segments.forEach((segment, index) => {
+    const startSeconds = (segment.source_start_frame / framesPerSecond).toFixed(6);
+    const endSeconds = (segment.source_end_frame / framesPerSecond).toFixed(6);
+    const videoFilters = [
+      `trim=start=${startSeconds}:end=${endSeconds}`,
+      "setpts=PTS-STARTPTS",
+    ];
+    for (const chapterFile of chapterFiles.filter((chapter) => chapter.segment_index === index)) {
+      const escapedTextPath = escapeFilterPath(chapterFile.path);
+      const titleStart = chapterFile.segment_offset_seconds;
+      const titleDuration = Math.min(4, Math.max(0.5, endSecondsFromFrames(segment, framesPerSecond) - titleStart));
+      const titleEnd = titleStart + titleDuration;
+      const titleEnable = `between(t,${titleStart.toFixed(2)},${titleEnd.toFixed(2)})`;
+      videoFilters.push(
+        `drawbox=x=0:y=h-190:w=iw:h=150:color=black@0.58:t=fill:enable='${titleEnable}'`,
+        `drawtext=fontfile=${FONT_PATH}:textfile=${escapedTextPath}:fontcolor=white:fontsize=44:box=0:x=(w-text_w)/2:y=h-135:enable='${titleEnable}'`,
+      );
+    }
+    videoFilters.push("format=yuv420p");
+    filterParts.push(`[0:v:0]${videoFilters.join(",")}[v${index}]`);
+
+    filterParts.push(
+      `[clean${index}]atrim=start=${startSeconds}:end=${endSeconds},asetpts=PTS-STARTPTS,` +
+      `afade=t=in:st=0:d=0.012,afade=t=out:st=${Math.max(0.01, endSecondsFromFrames(segment, framesPerSecond) - 0.012).toFixed(6)}:d=0.012[a${index}]`,
+    );
+  });
+
+  const videoInputs = segments.map((_, index) => `[v${index}]`).join("");
+  const audioInputs = segments.map((_, index) => `[a${index}]`).join("");
+  filterParts.push(`${videoInputs}concat=n=${segments.length}:v=1:a=0[vout]`);
+  filterParts.push(`${audioInputs}concat=n=${segments.length}:v=0:a=1[speech]`);
+
+  if (musicPath) {
+    filterParts.push(
+      `[1:a:0]aresample=48000,volume=0.12,afade=t=in:st=0:d=1[music]`,
+      `[music][speech]sidechaincompress=threshold=0.025:ratio=8:attack=25:release=500[ducked]`,
+      `[speech][ducked]amix=inputs=2:duration=first:dropout_transition=2,alimiter=limit=0.95[aout]`,
+    );
+  } else {
+    filterParts.push("[speech]alimiter=limit=0.95[aout]");
+  }
+
+  argumentsList.push(
+    "-filter_complex", filterParts.join(";"),
+    "-map", "[vout]", "-map", "[aout]",
+    "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+    "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+    "-metadata", "title=Autonomous AI Edit",
+    outputPath,
+  );
+  await run("ffmpeg", argumentsList);
+  return { output_path: outputPath, music_track: musicPath ? basename(musicPath) : null };
+}
+
+async function writeChapterTitleFiles(chapters, projectAssetsPath) {
+  const titleFiles = [];
+  for (const [index, chapter] of chapters.entries()) {
+    const segmentIndex = chapter.segment_index;
+    if (!Number.isInteger(segmentIndex)) continue;
+    const titlePath = join(projectAssetsPath, `chapter-${String(index + 1).padStart(2, "0")}.txt`);
+    await writeFile(titlePath, chapter.title.replaceAll(/\s+/gu, " ").trim(), "utf8");
+    titleFiles.push({
+      path: titlePath,
+      segment_index: segmentIndex,
+      segment_offset_seconds: chapter.segment_offset_seconds ?? 0,
+    });
+  }
+  return titleFiles;
+}
+
+function endSecondsFromFrames(segment, framesPerSecond) {
+  return (segment.source_end_frame - segment.source_start_frame) / framesPerSecond;
+}
+
+function escapeFilterPath(path) {
+  return `'${path.replaceAll("\\", "/").replaceAll(":", "\\:").replaceAll("'", "\\'")}'`;
+}

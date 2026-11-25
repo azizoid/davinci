@@ -63,10 +63,20 @@ export function createFcpXml(editPlan, probe, options) {
     .map((segment, index) => {
       const duration = segment.source_end_frame - segment.source_start_frame;
       const attributes = `name="${xmlEscape(sourceName)}" ref="r2" offset="${timeFromFrames(segment.timeline_start_frame, rateExpression)}" start="${timeFromFrames(segment.source_start_frame, rateExpression)}" duration="${timeFromFrames(duration, rateExpression)}"`;
-      if (!scales[index]) return `      <asset-clip ${attributes} />`;
-      return `      <asset-clip ${attributes}>
-        <adjust-transform scale="${scales[index]}" />
-      </asset-clip>`;
+      const chapterMarkers = (editPlan.chapters || [])
+        .filter((chapter) => chapter.segment_index === index)
+        .map((chapter) => {
+          const framesPerSecond = rate.numerator / rate.denominator;
+          const chapterFrame = Math.floor((chapter.source_start_ms / 1000) * framesPerSecond + 1e-7);
+          const chapterTime = timeFromFrames(chapterFrame, rateExpression);
+          return `        <chapter-marker start="${chapterTime}" duration="${frameDuration}" value="${xmlEscape(chapter.title)}" posterOffset="${chapterTime}" />`;
+        });
+      const children = [
+        scales[index] ? `        <adjust-transform scale="${scales[index]}" />` : null,
+        ...chapterMarkers,
+      ].filter(Boolean);
+      if (!children.length) return `      <asset-clip ${attributes} />`;
+      return `      <asset-clip ${attributes}>\n${children.join("\n")}\n      </asset-clip>`;
     })
     .join("\n");
 

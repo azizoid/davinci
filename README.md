@@ -11,7 +11,7 @@ The intended user experience is deliberately simple:
 
 Transcription, editorial cleanup, take selection, pacing, licensed B-roll research, visual reframing, audio cleanup, captions, timeline construction, quality checks, and rendering are all expected to happen without the user manually operating intermediate tools.
 
-The current E2E slice is CLI-triggered while the control panel is still being built. It does not add B-roll, music, or graphics.
+The current E2E slice is CLI-triggered while the control panel is still being built. Its primary output is an editable FCPXML cut timeline for DaVinci Resolve. An optional MP4 preview can be rendered separately; B-roll is not added.
 
 ## First E2E Slice
 
@@ -19,12 +19,12 @@ The current implementation performs:
 
 1. Source copy and media probing in Docker.
 2. Analysis-audio extraction with FFmpeg in Docker.
-3. ElevenLabs Scribe v2 transcription.
+3. ElevenLabs Scribe v2 transcription with optional source-specific vocabulary hints.
 4. Compact transcript and observation view for the editorial planner.
 5. Structured content selection for hook, context, main points, redundancy, tangents, and conclusion.
 6. Safe filler, repetition, and pause cleanup within selected content.
 7. A frame-aware Resolve operation plan and FCPXML timeline file.
-8. Captions and private execution artifacts.
+8. Speaker-paced cut timing, AI chapter data, captions, and private execution artifacts.
 
 The editorial planner uses a hosted text model. Only transcript text, timestamps, and observations are sent to it; the raw video stays local.
 
@@ -78,11 +78,15 @@ Place exactly one source video in:
 work/inbox/<your-video>.mov
 ```
 
+For product names or other terms Scribe may miss, optionally add a sibling `<video-name>.terms.txt` file with one term per line.
+
+To add a music bed, download a track you have permission to use from YouTube Studio's Audio Library and place its audio file in `work/music/`. Leave one track in that folder or pass `--music /workspace/work/music/track.mp3`. The renderer loops it as needed and ducks it under dialogue.
+
 The source is copied unchanged into `projects/<video-slug>/raw/` before processing.
 
 ### Run The Free-Compatible Pipeline
 
-The default `RESOLVE_MODE=fcpxml` does not require external scripting, Resolve Studio, or a host bridge. It creates a timeline file that regular Resolve can import.
+The default `RESOLVE_MODE=fcpxml` does not require external scripting, Resolve Studio, or a host bridge. It creates an editable cut timeline that regular Resolve can import. It does not render an MP4 by default.
 
 From the repository root:
 
@@ -91,7 +95,9 @@ docker compose build
 docker compose run --rm editor edit
 ```
 
-The command prints the exact FCPXML path. Open Resolve and import that file with **File > Import Timeline > FCPXML**. Resolve will create the edited timeline from the generated source ranges. You can then inspect and render it in the normal Resolve UI.
+The command prints the exact FCPXML path. Open Resolve and import that file with **File > Import Timeline > FCPXML**. Resolve will create the edited timeline from the generated source ranges. You can then inspect, add finishing effects, and render it in Resolve.
+
+To also create an optional MP4 preview, pass `--render-final`. Treat this as a convenience preview; the FCPXML timeline is the editable deliverable.
 
 For a specific source:
 
@@ -101,9 +107,15 @@ docker compose run --rm editor edit --source /workspace/work/inbox/your-video.mo
 
 The result is written to `projects/<video-slug>/resolve/timeline.fcpxml`.
 
+If planning stops after saving `plan/editorial-plan.json`, resume that job without retranscribing or calling the planner again:
+
+```sh
+docker compose run --rm editor resume --project <video-slug> --job <job-id>
+```
+
 ### Optional Studio Bridge
 
-The native bridge remains available as an optional `RESOLVE_MODE=bridge` path for a Resolve installation with external scripting. It is not required for regular Resolve and is not used by the default test.
+The native bridge can build the timeline directly in Resolve and apply Voice Isolation to the dialogue track. Voice Isolation automation requires DaVinci Resolve Studio 20.1 or later; the default FCPXML path remains available for other setups.
 
 Open Resolve, enable **System > General > External scripting > Local**, and leave Resolve running. Start the bridge:
 
@@ -113,15 +125,17 @@ HOST_PROJECT_ROOT="$PWD" \
   host/resolve_bridge.py
 ```
 
-Then run:
+Keep Resolve and the bridge process running, then run:
 
 ```sh
-docker compose run --rm -e RESOLVE_MODE=bridge editor edit
+docker compose run --rm -e RESOLVE_MODE=bridge editor edit --source /workspace/work/inbox/your-video.mov --project your-video
 ```
 
-The current profile performs no B-roll, music, graphics, or external media selection. It selects the strongest coherent dialogue content, applies safe cleanup, and exports a timeline for Resolve to import.
+Bridge mode creates and saves an editable Resolve project and timeline, then applies native Voice Isolation to audio track 1 at 70%. It does not render an MP4 unless `--render-final` is added. If Voice Isolation is unavailable in the installed edition or version, the timeline is still created and the command reports that the effect was skipped.
 
-Common hesitation tokens such as `uh`, `um`, `erm`, and `hmm` are removed automatically, along with an immediately preceding search pause. Expressive vocalizations such as `ah` and `agh` are preserved so they do not become accidental jump cuts. The current Free Resolve profile also removes clear repetitions and long pauses.
+The current profile preserves the speaker's measured cadence and selects coherent thought-level content. Chapter titles are written to `chapters.json`. The default FCPXML handoff is the source-grounded cut timeline; import it into Resolve to add audio processing, music, and graphic treatments before rendering. Use bridge mode to apply native Voice Isolation automatically.
+
+The planner reviews word timestamps and neighboring gaps. Clear cleanup is applied, while ambiguous passages remain in the editable timeline and are recorded as review decisions rather than causing the run to fail. Word-labeled waveform images are saved under each job's `analysis/audio-cut-reviews/` folder. Filler words and repetitions are not removed by an unconditional post-processing rule.
 
 ### Outputs
 
@@ -132,6 +146,8 @@ projects/your-video/
 |-- raw/your-video.mov
 |-- final.mp4
 |-- captions.srt
+|-- chapters.json
+|-- assets/chapter-*.txt
 |-- project.json
 |-- resolve/timeline.fcpxml
 `-- .work/<job-id>/

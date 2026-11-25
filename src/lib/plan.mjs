@@ -29,6 +29,16 @@ function frameAlignIntervals(intervals, fps) {
 
 export function buildObservations(transcript, probe) {
   const words = transcript.words;
+  const pauseDurations = words.slice(1).map((word, index) =>
+    Math.max(0, Math.round((word.start_s - words[index].end_s) * 1000)),
+  ).filter((duration) => duration <= 2500);
+  const sortedPauses = [...pauseDurations].sort((left, right) => left - right);
+  const percentile = (fraction) => sortedPauses.length
+    ? sortedPauses[Math.min(sortedPauses.length - 1, Math.floor((sortedPauses.length - 1) * fraction))]
+    : 250;
+  const typicalPauseMs = Math.min(700, percentile(0.5));
+  const longPauseThresholdMs = Math.max(1500, typicalPauseMs * 3.5, percentile(0.9) * 1.8);
+  const phraseGapThresholdMs = Math.max(1200, typicalPauseMs * 3, percentile(0.9) * 1.5);
   const observations = [];
   let observationIndex = 1;
   const nextId = () => `observation-${String(observationIndex++).padStart(6, "0")}`;
@@ -53,7 +63,7 @@ export function buildObservations(transcript, probe) {
     if (!nextWord) continue;
     const gapStart = endMs;
     const gapEnd = Math.round(nextWord.start_s * 1000);
-    if (gapEnd - gapStart >= 500) {
+    if (gapEnd - gapStart >= phraseGapThresholdMs) {
       observations.push({
         id: nextId(),
         ...coordinates(gapStart, gapEnd, probe),
@@ -86,6 +96,13 @@ export function buildObservations(transcript, probe) {
       interval_semantics: "half_open",
       source_video_fps: probe.video.fps_expression,
       source_audio_sample_rate: probe.audio.sample_rate,
+    },
+    cadence: {
+      typical_pause_ms: typicalPauseMs,
+      upper_normal_pause_ms: percentile(0.9),
+      phrase_gap_threshold_ms: phraseGapThresholdMs,
+      excessive_pause_threshold_ms: longPauseThresholdMs,
+      sample_count: pauseDurations.length,
     },
     observations,
   };
@@ -134,12 +151,15 @@ function complementIntervals(keptIntervals, durationMs) {
   return result;
 }
 
-function buildRemovalDecisions(observations, durationMs) {
+function buildRemovalDecisions(observationSet, durationMs, { allowSpeechCleanup = true } = {}) {
+  const observations = observationSet.observations;
+  const naturalPauseMs = observationSet.cadence?.typical_pause_ms ?? 300;
+  const longPauseThresholdMs = observationSet.cadence?.excessive_pause_threshold_ms ?? 1800;
   const decisions = [];
   const intervals = [];
   for (const [index, observation] of observations.entries()) {
     const [type] = observation.types.filter((value) => value !== "speech");
-    if (type === "filler") {
+    if (type === "filler" && allowSpeechCleanup) {
       const normalized = cleanWord(observation.text || "");
       if (!CUTTABLE_FILLERS.has(normalized)) continue;
       const previousSpeech = observations
@@ -147,8 +167,11 @@ function buildRemovalDecisions(observations, durationMs) {
         .reverse()
         .find((candidate) => candidate.types.includes("speech"));
       const pauseStart = previousSpeech?.end_ms ?? observation.start_ms;
-      const startsAfterPause = pauseStart < observation.start_ms;
-      const startMs = startsAfterPause ? pauseStart : observation.start_ms;
+      const precedingPauseMs = Math.max(0, observation.start_ms - pauseStart);
+      const startsAfterPause = precedingPauseMs > naturalPauseMs * 1.5;
+      const startMs = startsAfterPause
+        ? Math.max(pauseStart, observation.start_ms - naturalPauseMs)
+        : observation.start_ms;
       const pauseObservationIds = observations
         .slice(0, index)
         .filter((candidate) => candidate.types.includes("silence") && candidate.start_ms >= pauseStart && candidate.end_ms <= observation.start_ms)
@@ -170,7 +193,7 @@ function buildRemovalDecisions(observations, durationMs) {
       continue;
     }
 
-    if (type === "repetition") {
+    if (type === "repetition" && allowSpeechCleanup) {
       decisions.push({
         id: `decision-${String(decisions.length + 1).padStart(6, "0")}`,
         source_id: "source-001",
@@ -185,8 +208,8 @@ function buildRemovalDecisions(observations, durationMs) {
       intervals.push({ start_ms: observation.start_ms, end_ms: observation.end_ms });
     }
 
-    if (type === "silence" && observation.end_ms - observation.start_ms >= 1200) {
-      const keepAroundCutMs = 350;
+    if (type === "silence" && observation.end_ms - observation.start_ms >= longPauseThresholdMs) {
+      const keepAroundCutMs = Math.min(700, Math.max(400, naturalPauseMs * 2));
       const start = observation.start_ms + keepAroundCutMs;
       const end = observation.end_ms - keepAroundCutMs;
       if (end > start) {
@@ -210,7 +233,7 @@ function buildRemovalDecisions(observations, durationMs) {
 
 export function buildEditPlan(transcript, observations, probe, identifiers, editorialPlan = null) {
   const durationMs = Math.ceil(probe.format.duration_s * 1000);
-  const heuristic = buildRemovalDecisions(observations.observations, durationMs);
+  const heuristic = buildRemovalDecisions(observations, durationMs, { allowSpeechCleanup: !editorialPlan });
   const frameSafeHeuristicIntervals = frameAlignIntervals(heuristic.intervals, probe.video.fps);
   let decisions = heuristic.decisions;
   let intervals = frameSafeHeuristicIntervals;
@@ -218,11 +241,13 @@ export function buildEditPlan(transcript, observations, probe, identifiers, edit
   let editorialMetadata = null;
 
   if (editorialPlan) {
-    if (editorialPlan.review_ranges?.length) {
-      throw new Error("Editorial planner returned review ranges that could change meaning; no publishable timeline was created.");
-    }
-    const keepRanges = mergeIntervals(editorialPlan.keep_ranges);
-    const explicitRemovals = editorialPlan.remove_ranges || [];
+    const reviewRanges = editorialPlan.review_ranges || [];
+    // Ambiguous passages remain in the editable cut. A review request must never
+    // make the whole pipeline fail or silently remove the questioned speech.
+    const keepRanges = mergeIntervals([...editorialPlan.keep_ranges, ...reviewRanges]);
+    const explicitRemovals = (editorialPlan.remove_ranges || []).filter((range) =>
+      !reviewRanges.some((review) => range.start_ms < review.end_ms && range.end_ms > review.start_ms),
+    );
     const frameSafeExplicitRemovals = frameAlignIntervals(explicitRemovals, probe.video.fps);
     const omittedRanges = complementIntervals(keepRanges, durationMs);
     const omittedDecisions = omittedRanges.map((range, index) => ({
@@ -243,10 +268,19 @@ export function buildEditPlan(transcript, observations, probe, identifiers, edit
       reason_code: "editorial_content_cleanup",
       observation_ids: range.phrase_ids || [],
     }));
+    const reviewDecisions = reviewRanges.map((range, index) => ({
+      id: `decision-editorial-review-${String(index + 1).padStart(6, "0")}`,
+      source_id: "source-001",
+      ...range,
+      action: "review",
+      reason_code: "meaning_uncertain_preserve",
+      reason: `Preserve this passage in the timeline for human review: ${range.reason}`,
+      observation_ids: range.phrase_ids || [],
+    }));
     const safeDecisions = heuristic.decisions.filter((decision) =>
       keepRanges.some((range) => decision.start_ms < range.end_ms && decision.end_ms > range.start_ms),
     );
-    decisions = [...omittedDecisions, ...explicitDecisions, ...safeDecisions];
+    decisions = [...omittedDecisions, ...explicitDecisions, ...reviewDecisions, ...safeDecisions];
     intervals = mergeIntervals([
       ...omittedRanges,
       ...frameSafeExplicitRemovals,
@@ -258,6 +292,7 @@ export function buildEditPlan(transcript, observations, probe, identifiers, edit
       warnings: editorialPlan.warnings,
       provider: editorialPlan.provider,
       model: editorialPlan.model,
+      review_ranges: reviewRanges,
     };
   } else {
     sourceRanges = complementIntervals(intervals, durationMs);
@@ -316,7 +351,9 @@ export function buildEditPlan(transcript, observations, probe, identifiers, edit
       source_timebase: probe.video.fps_expression,
       timeline_timebase: probe.video.fps_expression,
       segments,
-      omitted_enhancements: ["broll", "music", "graphics"],
+      chapters: mapChapters(editorialPlan?.chapters || [], segments, probe),
+      review_ranges: editorialPlan?.review_ranges || [],
+      omitted_enhancements: [],
     },
     operationPlan: {
       schema_version: "1.0",
@@ -352,6 +389,28 @@ export function buildEditPlan(transcript, observations, probe, identifiers, edit
     keptWords: transcript.words,
     removedIntervals: intervals,
   };
+}
+
+function mapChapters(chapters, segments, probe) {
+  const mapped = [];
+  for (const chapter of chapters) {
+    const chapterSourceFrame = Math.floor((chapter.start_ms / 1000) * probe.video.fps + 1e-7);
+    const segmentIndex = segments.findIndex((candidate) => candidate.source_end_frame > chapterSourceFrame);
+    const segment = segments[segmentIndex];
+    if (!segment) continue;
+    const timelineFrame = segment.timeline_start_frame + Math.max(0, chapterSourceFrame - segment.source_start_frame);
+    const last = mapped.at(-1);
+    if (last && last.timeline_start_frame === timelineFrame) continue;
+    mapped.push({
+      title: chapter.title.trim(),
+      source_start_ms: chapter.start_ms,
+      timeline_start_frame: timelineFrame,
+      timeline_start_ms: Math.round((timelineFrame / probe.video.fps) * 1000),
+      segment_index: segmentIndex,
+      segment_offset_seconds: Math.max(0, (chapterSourceFrame - segment.source_start_frame) / probe.video.fps),
+    });
+  }
+  return mapped;
 }
 
 function sourceToTimelineMs(ms, segments, probe, boundary = "start") {

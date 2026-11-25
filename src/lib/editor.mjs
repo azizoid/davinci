@@ -15,11 +15,15 @@ Apply these priorities in order:
 8. Do not remove valuable material merely to make the result shorter.
 9. Keep intentional rhetorical repetition and meaningful conversational markers.
 10. Use review ranges only when uncertainty could materially change meaning.
-11. Select complete thought ranges, not merely phrases containing relevant words. When a source phrase contains a false start, a connector chain such as 'So, and...', or an unfinished word followed by a clean restart, begin at the clean restart and omit the abandoned prefix.
+11. Select complete thought ranges, not merely phrases containing relevant words. Treat transcript text as imperfect evidence and use adjacent sentence context plus token timing/confidence. Remove an abandoned fragment only when a clear restart makes it unmistakable; retain complete meaningful words and do not guess from duration alone.
+12. The speaker may use a slower, deliberate cadence. Do not cut ordinary inter-word gaps or sentence pauses just to make the delivery fast. Use the supplied cadence profile and each token's measured gaps to distinguish normal rhythm from outlier dead air.
+13. A complete word drawn out for emphasis (for example, “thaaaat”) is meaningful speech: preserve it. Preserve meaningful repetition, rhetorical emphasis, and self-corrections. Distinguish those from abandoned starts. Only remove speech when the supplied context makes the mistake clear; otherwise keep it or mark it for review.
+14. Prefer fewer, cleaner edits across complete thoughts. For a clear abandoned start, return a precise remove range aligned to its token timestamps and explain the restart evidence. Do not remove ordinary hesitations automatically.
+15. Divide the selected narrative into useful chapters. Titles must be short, concrete, faithful to the spoken content, and ordered by their first source timestamp.
 
-This test has no B-roll, music, graphics, or generated speech. Select dialogue ranges only.
+Do not plan B-roll, music, or generated speech. Plan only source-grounded dialogue selection and chapter timestamps.
 
-Return source ranges using the supplied millisecond timestamps. Ranges must be ordered, non-overlapping, and grounded in the supplied phrase IDs. Keep ranges are the complete source material for the final assembly. Remove ranges explain content omitted from the selected assembly. Do not create a range for a filler or pause that is already inside a larger kept range unless it is a meaningful content decision; the deterministic pass removes isolated 'uh'/'um'-type hesitation tokens and all directly preceding pause, plus clear repetitions, while preserving expressive 'ah'/'agh' vocalizations and natural cadence.`;
+Return source ranges using the supplied millisecond timestamps. Ranges must be ordered, non-overlapping, and grounded in the supplied phrase IDs. Keep ranges are the complete source material for the final assembly. Remove ranges explain content omitted from the selected assembly. Speech-level cleanup is your decision; no automatic filler/repetition removal will run after your plan. Use review ranges for ambiguous starts where cutting could change meaning.`;
 
 const EDITORIAL_SCHEMA = {
   type: "object",
@@ -70,10 +74,22 @@ const EDITORIAL_SCHEMA = {
         required: ["start_ms", "end_ms", "reason", "confidence", "phrase_ids"],
       },
     },
+    chapters: {
+      type: "array",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        properties: {
+          start_ms: { type: "integer", minimum: 0 },
+          title: { type: "string" },
+        },
+        required: ["start_ms", "title"],
+      },
+    },
     summary: { type: "string", minLength: 1 },
     warnings: { type: "array", items: { type: "string" } },
   },
-  required: ["keep_ranges", "remove_ranges", "review_ranges", "summary", "warnings"],
+  required: ["keep_ranges", "remove_ranges", "review_ranges", "chapters", "summary", "warnings"],
 };
 
 function cleanText(value) {
@@ -95,6 +111,8 @@ export function buildEditorialView(transcript, observations) {
   const phrases = [];
   let current = [];
   let phraseIndex = 1;
+  const transcriptIndex = new Map(transcript.words.map((word, index) => [word.id, index]));
+  const phraseGapThresholdSeconds = 0.5;
   const flush = () => {
     if (!current.length) return;
     const startMs = Math.round(current[0].start_s * 1000);
@@ -105,6 +123,25 @@ export function buildEditorialView(transcript, observations) {
       start_ms: startMs,
       end_ms: endMs,
       text,
+      tokens: current.map((word) => {
+        const wordIndex = transcriptIndex.get(word.id);
+        const previousWord = transcript.words[wordIndex - 1];
+        const nextWord = transcript.words[wordIndex + 1];
+        return {
+        id: word.id,
+        text: word.text,
+        start_ms: Math.round(word.start_s * 1000),
+        end_ms: Math.max(Math.round(word.start_s * 1000) + 1, Math.round(word.end_s * 1000)),
+        duration_ms: Math.max(1, Math.round((word.end_s - word.start_s) * 1000)),
+        gap_before_ms: previousWord
+          ? Math.max(0, Math.round((word.start_s - previousWord.end_s) * 1000))
+          : null,
+        gap_after_ms: nextWord
+          ? Math.max(0, Math.round((nextWord.start_s - word.end_s) * 1000))
+          : null,
+        confidence: word.confidence ?? null,
+        };
+      }),
       observations: overlapTypes(startMs, endMs, observations.observations),
     });
     current = [];
@@ -112,7 +149,7 @@ export function buildEditorialView(transcript, observations) {
 
   for (const word of transcript.words) {
     const previous = current.at(-1);
-    if (previous && word.start_s - previous.end_s >= 0.5) flush();
+    if (previous && (word.start_s - previous.end_s >= phraseGapThresholdSeconds || /[.!?][”’]?$/u.test(previous.text))) flush();
     current.push(word);
   }
   flush();
@@ -126,6 +163,7 @@ export function buildEditorialView(transcript, observations) {
   for (const phrase of phrases) {
     const tags = phrase.observations.length ? ` {${phrase.observations.join(",")}}` : "";
     lines.push(`${phrase.id} [${phrase.start_ms}-${phrase.end_ms}]${tags} ${phrase.text}`);
+    lines.push(`  tokens: ${phrase.tokens.map((token) => `${JSON.stringify(token.text)}@${token.start_ms}-${token.end_ms}ms(dur=${token.duration_ms},gap_before=${token.gap_before_ms ?? "?"},gap_after=${token.gap_after_ms ?? "?"},conf=${token.confidence ?? "?"},${token.id})`).join(" ")}`);
   }
   return { phrases, markdown: `${lines.join("\n")}\n` };
 }
@@ -153,7 +191,14 @@ function validateRanges(plan, durationMs) {
     }
   }
   if (!plan.keep_ranges?.length) throw new Error("Editorial planner returned no keep ranges.");
-  return plan;
+  const chapters = plan.chapters || [];
+  if (chapters.some((chapter) => !Number.isInteger(chapter.start_ms) || chapter.start_ms < 0 || chapter.start_ms >= durationMs || !chapter.title?.trim())) {
+    throw new Error("Editorial planner returned an invalid chapter.");
+  }
+  if (chapters.some((chapter, index) => index > 0 && chapter.start_ms <= chapters[index - 1].start_ms)) {
+    throw new Error("Editorial planner returned chapters out of order.");
+  }
+  return { ...plan, chapters };
 }
 
 export async function createEditorialPlan(transcript, observations, probe, providerOverride) {
@@ -169,6 +214,7 @@ export async function createEditorialPlan(transcript, observations, probe, provi
       keep_ranges: [{ start_ms: 0, end_ms: durationMs, reason: "Keep source for deterministic test cleanup.", confidence: 1, phrase_ids: view.phrases.map((phrase) => phrase.id) }],
       remove_ranges: [],
       review_ranges: [],
+      chapters: [],
       summary: "Heuristic dry-run: retain the full source and apply only safe deterministic cleanup.",
       warnings: ["This is not a content-selection pass."],
     };
@@ -183,8 +229,13 @@ export async function createEditorialPlan(transcript, observations, probe, provi
 
   const prompt = [
     `Source duration: ${Math.ceil(probe.format.duration_s * 1000)} ms.`,
-    "Profile: polished talking-head edit, no B-roll, no music, no graphics.",
+    `Speaker cadence profile: ${JSON.stringify(observations.cadence || {})}.`,
+    "Profile: polished talking-head edit. Preserve this speaker's natural, potentially slower rhythm; remove only clearly excessive pauses, not ordinary gaps between deliberately spoken words.",
+    "Avoid many short jump cuts. Select coherent thoughts and preserve complete breaths and enough room at each cut for comfortable speech.",
+    "Inspect every token line when deciding speech cleanup. Spoken spellings and ASR text can be imperfect. Preserve stretched complete words (including emphasized ‘that’), purposeful repetition, and self-correction. A long token is not evidence of a mistake. Cut a mistaken start only when the token sequence and following restart clearly prove it was abandoned; otherwise keep it. Return a precise remove range for each clear abandoned start, and use review_ranges for ambiguity.",
+    "Use gap_before_ms and gap_after_ms to see the actual timestamp space around a word. When the previous phrase naturally ends and the next clause works without an optional connector (for example, ‘yesterday, that AI limits…’ → ‘yesterday, AI limits…’), consider removing just that connector if the neighboring gaps make a clean join. Keep a meaningful grammatical word; never cut solely because a gap exists.",
     "Select the strongest complete narrative. Do not shorten it just to meet a duration target.",
+    "Return chapter titles at their first retained sentence. Titles should be 2–6 words. Use an empty list if the recording has only one useful topic.",
     "",
     view.markdown,
   ].join("\n");

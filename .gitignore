@@ -1,4 +1,5 @@
 .env
+.work/resolve-bridge.token
 .DS_Store
 node_modules/
 __pycache__/
@@ -19,5 +20,8 @@ projects/*/.work/
 # Runtime workspaces and results from the initial layout.
 work/inbox/*
 !work/inbox/README.md
+!work/inbox/*.terms.txt
+work/music/*
+!work/music/README.md
 work/jobs/*/
 results/*/

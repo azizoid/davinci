@@ -2,7 +2,9 @@
 """Small native Resolve host adapter for the first E2E test."""
 
 import json
+import hmac
 import os
+import secrets
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -13,6 +15,20 @@ import DaVinciResolveScript as dvr_script
 
 HOST_PROJECT_ROOT = Path(os.environ.get("HOST_PROJECT_ROOT", Path.cwd())).resolve()
 PORT = int(os.environ.get("RESOLVE_BRIDGE_PORT", "8787"))
+TOKEN_PATH = HOST_PROJECT_ROOT / ".work" / "resolve-bridge.token"
+
+
+def create_bridge_token() -> str:
+    TOKEN_PATH.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    token = secrets.token_urlsafe(32)
+    descriptor = os.open(TOKEN_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as token_file:
+        token_file.write(token)
+    os.chmod(TOKEN_PATH, 0o600)
+    return token
+
+
+BRIDGE_TOKEN = create_bridge_token()
 
 
 def resolve_path(container_path: str) -> Path:
@@ -84,7 +100,6 @@ def execute(plan):
     source_path = resolve_path(target["source_path"])
     output_path = resolve_path(target["output_path"])
     project_export_path = resolve_path(target["project_export_path"])
-    output_path.parent.mkdir(parents=True, exist_ok=True)
     project_export_path.parent.mkdir(parents=True, exist_ok=True)
     if not source_path.exists():
         raise RuntimeError(f"Resolve source does not exist: {source_path}")
@@ -153,46 +168,76 @@ def execute(plan):
                 raise RuntimeError(f"Could not append {segment['segment_id']} to Resolve timeline.")
 
     project.SetCurrentTimeline(timeline)
-    project_manager.SaveProject()
-    format_name, codec_name = choose_render_codec(project)
-    render_settings = {
-        "SelectAllFrames": True,
-        "TargetDir": str(output_path.parent),
-        "CustomName": output_path.stem,
-        "ExportVideo": True,
-        "ExportAudio": True,
-        "VideoQuality": "Best",
-        "AudioCodec": "aac",
-        "ReplaceExistingFilesInPlace": True,
+    voice_isolation = {
+        "requested": True,
+        "applied": False,
+        "track_index": 1,
+        "amount": 70,
+        "message": None,
     }
-    if not project.SetRenderSettings(render_settings):
-        raise RuntimeError("Resolve rejected the render settings.")
-    render_job_id = project.AddRenderJob()
-    if not render_job_id:
-        raise RuntimeError("Resolve could not create the render job.")
-    if not project.StartRendering([render_job_id]):
-        raise RuntimeError("Resolve could not start the render job.")
-
-    while project.IsRenderingInProgress():
-        time.sleep(1)
-    status = project.GetRenderJobStatus(render_job_id) or {}
-    if status.get("JobStatus") != "Complete":
-        raise RuntimeError(f"Resolve render failed: {status}")
-    if not output_path.exists():
-        raise RuntimeError(f"Resolve reported completion but output is missing: {output_path}")
+    try:
+        if timeline.GetTrackCount("audio") < 1:
+            voice_isolation["message"] = "Timeline has no audio track."
+        else:
+            applied = timeline.SetVoiceIsolationState(
+                1,
+                {"isEnabled": True, "amount": voice_isolation["amount"]},
+            )
+            voice_isolation["applied"] = bool(applied)
+            if not applied:
+                voice_isolation["message"] = (
+                    "Resolve did not enable Voice Isolation. Confirm DaVinci Resolve Studio 20.1 or later."
+                )
+    except Exception as error:
+        voice_isolation["message"] = (
+            "Could not enable native Voice Isolation. Confirm DaVinci Resolve Studio 20.1 or later "
+            f"and scripting access is enabled: {error}"
+        )
+    project_manager.SaveProject()
     if not project_manager.ExportProject(project_name, str(project_export_path), True):
         raise RuntimeError(f"Resolve could not export project: {project_export_path}")
 
-    return {
+    result = {
         "project_name": project_name,
         "timeline_name": timeline_name,
-        "render_path": str(output_path),
         "project_export_path": str(project_export_path),
-        "render_format": format_name,
-        "render_codec": codec_name,
-        "render_status": status,
+        "voice_isolation": voice_isolation,
         "timeline_snapshot": snapshot_timeline(timeline),
     }
+    if target.get("render_final"):
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        format_name, codec_name = choose_render_codec(project)
+        render_settings = {
+            "SelectAllFrames": True,
+            "TargetDir": str(output_path.parent),
+            "CustomName": output_path.stem,
+            "ExportVideo": True,
+            "ExportAudio": True,
+            "VideoQuality": "Best",
+            "AudioCodec": "aac",
+            "ReplaceExistingFilesInPlace": True,
+        }
+        if not project.SetRenderSettings(render_settings):
+            raise RuntimeError("Resolve rejected the render settings.")
+        render_job_id = project.AddRenderJob()
+        if not render_job_id:
+            raise RuntimeError("Resolve could not create the render job.")
+        if not project.StartRendering([render_job_id]):
+            raise RuntimeError("Resolve could not start the render job.")
+        while project.IsRenderingInProgress():
+            time.sleep(1)
+        status = project.GetRenderJobStatus(render_job_id) or {}
+        if status.get("JobStatus") != "Complete":
+            raise RuntimeError(f"Resolve render failed: {status}")
+        if not output_path.exists():
+            raise RuntimeError(f"Resolve reported completion but output is missing: {output_path}")
+        result.update({
+            "render_path": str(output_path),
+            "render_format": format_name,
+            "render_codec": codec_name,
+            "render_status": status,
+        })
+    return result
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -207,7 +252,15 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def is_authorized(self):
+        supplied = self.headers.get("Authorization", "")
+        expected = f"Bearer {BRIDGE_TOKEN}"
+        return hmac.compare_digest(supplied, expected)
+
     def do_GET(self):
+        if not self.is_authorized():
+            self.send_json(401, {"error": "unauthorized"})
+            return
         if self.path == "/health":
             try:
                 resolve = connect_resolve()
@@ -218,6 +271,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(404, {"error": "not found"})
 
     def do_POST(self):
+        if not self.is_authorized():
+            self.send_json(401, {"error": "unauthorized"})
+            return
         if self.path != "/execute":
             self.send_json(404, {"error": "not found"})
             return
@@ -230,6 +286,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    print(f"Resolve bridge listening on http://127.0.0.1:{PORT}", flush=True)
+    print(f"Resolve bridge listening on port {PORT} with token authentication", flush=True)
     print(f"Project root: {HOST_PROJECT_ROOT}", flush=True)
-    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()
+    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
