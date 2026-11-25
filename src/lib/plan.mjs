@@ -334,7 +334,7 @@ export function buildEditPlan(transcript, observations, probe, identifiers, edit
 
   const projectPath = identifiers.projectPath;
   const outputPath = `${projectPath}/final.mp4`;
-  const projectExportPath = `${projectPath}/.work/resolve/${identifiers.projectName}.drp`;
+  const projectExportPath = `${projectPath}/resolve/${identifiers.projectName}.drp`;
   const sourcePath = identifiers.sourcePath;
 
   return {

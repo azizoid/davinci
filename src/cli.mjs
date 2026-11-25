@@ -1,8 +1,8 @@
-import { copyFile, mkdir, readFile, writeFile } from "node:fs/promises";
+import { copyFile, readFile, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { ensureDir, fileExists, isoTimestamp, listFiles, loadDotEnv, sha256, slugify, writeJson } from "./lib/runtime.mjs";
+import { ensureDir, fileExists, listFiles, loadDotEnv, slugify, writeJson } from "./lib/runtime.mjs";
 import { extractAnalysisAudio, probeMedia } from "./lib/probe.mjs";
 import { buildEditPlan, buildObservations, buildSrt } from "./lib/plan.mjs";
 import { executeResolve } from "./lib/resolve-client.mjs";
@@ -11,6 +11,7 @@ import { createFcpXml } from "./lib/fcpxml.mjs";
 import { createEditorialPlan } from "./lib/editor.mjs";
 import { discoverMusicTrack, renderFinalMedia } from "./lib/render.mjs";
 import { writeAudioCutReviews } from "./lib/audio-review.mjs";
+import { jobIdentifiers, jobWorkspace, publishJob, readJob, storeSource, verifyJobSource } from "./lib/workspace.mjs";
 
 const PROJECT_ROOT = process.env.PROJECT_ROOT || resolve(fileURLToPath(new URL("..", import.meta.url)));
 const VIDEO_EXTENSIONS = new Set([".mp4", ".mov", ".m4v", ".mkv", ".avi"]);
@@ -50,35 +51,30 @@ async function runReplan(args) {
   if (!options.project || !options.job) throw new Error("replan requires --project and --job.");
   if (process.env.WORKSPACE_RIGHTS_ATTESTED !== "true") throw new Error("Set WORKSPACE_RIGHTS_ATTESTED=true in .env after confirming you have permission to process this recording.");
   const projectSlug = slugify(options.project);
-  const projectPath = join(PROJECT_ROOT, "projects", projectSlug);
-  const previousJobPath = join(projectPath, ".work", options.job);
-  const analysisPath = join(previousJobPath, "analysis");
+  const previous = jobWorkspace(PROJECT_ROOT, projectSlug, options.job);
+  const previousJob = await readJob(previous);
+  const source = await verifyJobSource(previous, previousJob.source);
+  const { analysisPath } = previous;
   const transcript = await fileExists(join(analysisPath, "transcript.raw.json"))
     ? normalizeTranscript(JSON.parse(await readFile(join(analysisPath, "transcript.raw.json"), "utf8")))
     : JSON.parse(await readFile(join(analysisPath, "transcript.normalized.json"), "utf8"));
   const probe = JSON.parse(await readFile(join(analysisPath, "media-probe.json"), "utf8"));
-  const projectManifest = JSON.parse(await readFile(join(projectPath, "project.json"), "utf8"));
-  const sourceName = projectManifest.source.path.replace(/^raw\//u, "");
-  const sourcePath = join(projectPath, "raw", sourceName);
-  const sourceHash = await sha256(sourcePath);
-  const jobId = `${projectSlug}-${isoTimestamp()}`;
-  const jobPath = join(projectPath, ".work", jobId);
-  const newAnalysisPath = join(jobPath, "analysis");
-  const planPath = join(jobPath, "plan");
-  const resolvePath = join(jobPath, "resolve");
+  const workspace = jobWorkspace(PROJECT_ROOT, projectSlug);
+  const { jobId, analysisPath: newAnalysisPath, planPath, resolvePath, outputPath } = workspace;
   const reviewPath = join(newAnalysisPath, "audio-cut-reviews");
-  const visibleResolvePath = join(projectPath, "resolve");
+  const visibleResolvePath = join(outputPath, "resolve");
   await Promise.all([ensureDir(newAnalysisPath), ensureDir(planPath), ensureDir(resolvePath), ensureDir(visibleResolvePath), ensureDir(reviewPath)]);
   const manifest = {
     schema_version: "1.0", job_id: jobId, project_id: projectSlug, state: "analyzed",
-    source: { original_path: sourcePath, sha256: sourceHash }, profile: "polished-talking-head-v2",
+    source, profile: "polished-talking-head-v2",
     states: [{ state: "analyzed", at: new Date().toISOString() }], replan_of: options.job,
   };
   const advance = async (state) => {
     manifest.state = state;
     manifest.states.push({ state, at: new Date().toISOString() });
-    await writeJson(join(jobPath, "job.json"), manifest);
+    await writeJson(workspace.manifestPath, manifest);
   };
+  await writeJson(workspace.manifestPath, manifest);
   await writeJson(join(newAnalysisPath, "transcript.normalized.json"), transcript);
   if (await fileExists(join(analysisPath, "transcript.raw.json"))) {
     await copyFile(join(analysisPath, "transcript.raw.json"), join(newAnalysisPath, "transcript.raw.json"));
@@ -96,28 +92,20 @@ async function runReplan(args) {
   await writeAudioCutReviews(join(newAnalysisPath, "audio.wav"), [...editorialPlan.remove_ranges, ...editorialPlan.review_ranges], transcript.words, reviewPath, writeJson);
   await writeFile(join(newAnalysisPath, "editorial-view.md"), formatEditorialView(editorialPlan.phrases), "utf8");
   await writeJson(join(planPath, "editorial-plan.json"), editorialPlan);
-  const projectName = `AI Edit - ${projectSlug} - ${jobId.slice(-14)}`;
-  const identifiers = {
-    jobId,
-    projectPath: `/workspace/projects/${projectSlug}`,
-    sourcePath: `/workspace/projects/${projectSlug}/raw/${sourceName}`,
-    fcpxmlPath: `/workspace/projects/${projectSlug}/resolve/timeline.fcpxml`,
-    projectName,
-  };
+  const identifiers = jobIdentifiers(workspace, source);
   const plan = buildEditPlan(transcript, observations, probe, identifiers, editorialPlan);
   await writeJson(join(planPath, "edit-decision-list.json"), plan.decisionList);
   await writeJson(join(planPath, "edit-plan.json"), plan.editPlan);
   await writeJson(join(planPath, "resolve-operation-plan.json"), plan.operationPlan);
-  await writeJson(join(projectPath, "chapters.json"), { schema_version: "1.0", chapters: plan.editPlan.chapters });
-  await writeFile(join(projectPath, "captions.srt"), buildSrt(transcript, plan.editPlan, probe), "utf8");
+  await writeJson(join(outputPath, "chapters.json"), { schema_version: "1.0", chapters: plan.editPlan.chapters });
+  await writeFile(join(outputPath, "captions.srt"), buildSrt(transcript, plan.editPlan, probe), "utf8");
   const hostProjectRoot = process.env.HOST_PROJECT_ROOT;
   if (!hostProjectRoot) throw new Error("HOST_PROJECT_ROOT is required to create a Resolve-importable FCPXML file.");
-  const hostSourcePath = join(hostProjectRoot, "projects", projectSlug, "raw", sourceName);
-  const hostFcpXmlPath = join(hostProjectRoot, "projects", projectSlug, "resolve", "timeline.fcpxml");
-  await writeFile(join(visibleResolvePath, "timeline.fcpxml"), createFcpXml(plan.editPlan, probe, { hostSourcePath, projectName }), "utf8");
-  projectManifest.latest_job_id = jobId;
-  await writeJson(join(projectPath, "project.json"), projectManifest);
+  const hostSourcePath = join(hostProjectRoot, "projects", projectSlug, source.path);
+  const hostFcpXmlPath = join(hostProjectRoot, "projects", projectSlug, workspace.editPath, "resolve", "timeline.fcpxml");
+  await writeFile(join(visibleResolvePath, "timeline.fcpxml"), createFcpXml(plan.editPlan, probe, { hostSourcePath, projectName: identifiers.projectName }), "utf8");
   await advance("planned");
+  await publishJob(workspace, manifest);
   console.log(`[${jobId}] planned ${plan.editPlan.segments.length} kept segments and ${plan.decisionList.decisions.length - 1} removals`);
   console.log(`[${jobId}] Resolve timeline handoff: ${hostFcpXmlPath}`);
 }
@@ -126,29 +114,18 @@ async function runResume(args) {
   const options = parseArgs(args);
   if (!options.project || !options.job) throw new Error("resume requires --project and --job.");
   const projectSlug = slugify(options.project);
-  const projectPath = join(PROJECT_ROOT, "projects", projectSlug);
-  const jobPath = join(projectPath, ".work", options.job);
-  const analysisPath = join(jobPath, "analysis");
-  const planPath = join(jobPath, "plan");
-  const resolvePath = join(jobPath, "resolve");
-  const visibleResolvePath = join(projectPath, "resolve");
+  const workspace = jobWorkspace(PROJECT_ROOT, projectSlug, options.job);
+  const jobManifest = await readJob(workspace);
+  const source = await verifyJobSource(workspace, jobManifest.source);
+  jobManifest.source = source;
+  const { analysisPath, planPath, resolvePath, outputPath } = workspace;
+  const visibleResolvePath = join(outputPath, "resolve");
   const transcript = await fileExists(join(analysisPath, "transcript.raw.json"))
     ? normalizeTranscript(JSON.parse(await readFile(join(analysisPath, "transcript.raw.json"), "utf8")))
     : JSON.parse(await readFile(join(analysisPath, "transcript.normalized.json"), "utf8"));
   const probe = JSON.parse(await readFile(join(analysisPath, "media-probe.json"), "utf8"));
   const editorialPlan = JSON.parse(await readFile(join(planPath, "editorial-plan.json"), "utf8"));
-  const projectManifest = JSON.parse(await readFile(join(projectPath, "project.json"), "utf8"));
-  const sourceName = projectManifest.source.path.replace(/^raw\//u, "");
-  const jobManifestPath = join(jobPath, "job.json");
-  const jobManifest = JSON.parse(await readFile(jobManifestPath, "utf8"));
-  const projectName = `AI Edit - ${projectSlug} - ${options.job.slice(-14)}`;
-  const identifiers = {
-    jobId: options.job,
-    projectPath: `/workspace/projects/${projectSlug}`,
-    sourcePath: `/workspace/projects/${projectSlug}/raw/${sourceName}`,
-    fcpxmlPath: `/workspace/projects/${projectSlug}/resolve/timeline.fcpxml`,
-    projectName,
-  };
+  const identifiers = jobIdentifiers(workspace, source);
   const plan = buildEditPlan(transcript, buildObservations(transcript, probe), probe, identifiers, editorialPlan);
   await Promise.all([ensureDir(planPath), ensureDir(resolvePath), ensureDir(visibleResolvePath)]);
   await writeJson(join(analysisPath, "transcript.normalized.json"), transcript);
@@ -162,19 +139,18 @@ async function runResume(args) {
   await writeJson(join(planPath, "edit-decision-list.json"), plan.decisionList);
   await writeJson(join(planPath, "edit-plan.json"), plan.editPlan);
   await writeJson(join(planPath, "resolve-operation-plan.json"), plan.operationPlan);
-  await writeJson(join(projectPath, "chapters.json"), { schema_version: "1.0", chapters: plan.editPlan.chapters });
-  await writeFile(join(projectPath, "captions.srt"), buildSrt(transcript, plan.editPlan, probe), "utf8");
+  await writeJson(join(outputPath, "chapters.json"), { schema_version: "1.0", chapters: plan.editPlan.chapters });
+  await writeFile(join(outputPath, "captions.srt"), buildSrt(transcript, plan.editPlan, probe), "utf8");
   const hostProjectRoot = process.env.HOST_PROJECT_ROOT;
   if (!hostProjectRoot) throw new Error("HOST_PROJECT_ROOT is required to create a Resolve-importable FCPXML file.");
-  const hostSourcePath = join(hostProjectRoot, "projects", projectSlug, "raw", sourceName);
-  const hostFcpXmlPath = join(hostProjectRoot, "projects", projectSlug, "resolve", "timeline.fcpxml");
-  await writeFile(join(visibleResolvePath, "timeline.fcpxml"), createFcpXml(plan.editPlan, probe, { hostSourcePath, projectName }), "utf8");
+  const hostSourcePath = join(hostProjectRoot, "projects", projectSlug, source.path);
+  const hostFcpXmlPath = join(hostProjectRoot, "projects", projectSlug, workspace.editPath, "resolve", "timeline.fcpxml");
+  await writeFile(join(visibleResolvePath, "timeline.fcpxml"), createFcpXml(plan.editPlan, probe, { hostSourcePath, projectName: identifiers.projectName }), "utf8");
   jobManifest.state = "planned";
   jobManifest.states ||= [];
   jobManifest.states.push({ state: "planned", at: new Date().toISOString(), resumed: true });
-  await writeJson(jobManifestPath, jobManifest);
-  projectManifest.latest_job_id = options.job;
-  await writeJson(join(projectPath, "project.json"), projectManifest);
+  await writeJson(workspace.manifestPath, jobManifest);
+  await publishJob(workspace, jobManifest);
   console.log(`[${options.job}] resumed from cached editorial plan; ${editorialPlan.review_ranges?.length || 0} uncertain passage(s) retained for review`);
   console.log(`[${options.job}] Resolve timeline handoff: ${hostFcpXmlPath}`);
 }
@@ -189,54 +165,35 @@ async function runEdit(args) {
   const source = options.source ? resolve(options.source) : await discoverSource(inbox);
   if (!(await fileExists(source))) throw new Error(`Source file does not exist: ${source}`);
 
-  const sourceHash = await sha256(source);
   const projectSlug = slugify(options.project || basename(source, extname(source)));
-  const projectPath = join(PROJECT_ROOT, "projects", projectSlug);
-  const jobId = `${projectSlug}-${isoTimestamp()}`;
-  const jobPath = join(projectPath, ".work", jobId);
-  const analysisPath = join(jobPath, "analysis");
-  const planPath = join(jobPath, "plan");
-  const resolvePath = join(jobPath, "resolve");
-  const visibleResolvePath = join(projectPath, "resolve");
+  const workspace = jobWorkspace(PROJECT_ROOT, projectSlug);
+  const { jobId, jobPath, projectPath, analysisPath, planPath, resolvePath, outputPath } = workspace;
+  const visibleResolvePath = join(outputPath, "resolve");
   const resolveMode = options.resolveMode || process.env.RESOLVE_MODE || "fcpxml";
   await Promise.all([
-    ensureDir(join(projectPath, "raw")),
-    ensureDir(join(projectPath, "assets")),
-    ensureDir(join(projectPath, "thumbnails")),
-    ensureDir(join(projectPath, "shorts")),
-    ensureDir(join(projectPath, "social")),
     ensureDir(visibleResolvePath),
     ensureDir(analysisPath),
     ensureDir(planPath),
     ensureDir(resolvePath),
   ]);
 
-  const sourceName = await copySource(source, projectPath, sourceHash);
-  const projectSource = join(projectPath, "raw", sourceName);
-  const projectName = `AI Edit - ${projectSlug} - ${jobId.slice(-14)}`;
+  const sourceRef = await storeSource(workspace, source);
+  const projectSource = join(projectPath, sourceRef.path);
   const jobManifest = {
     schema_version: "1.0",
     job_id: jobId,
     project_id: projectSlug,
     state: "discovered",
-    source: { original_path: source, sha256: sourceHash },
+    source: sourceRef,
     profile: "polished-talking-head-v2",
     states: [{ state: "discovered", at: new Date().toISOString() }],
   };
   const advance = async (state) => {
     jobManifest.state = state;
     jobManifest.states.push({ state, at: new Date().toISOString() });
-    await writeJson(join(jobPath, "job.json"), jobManifest);
+    await writeJson(workspace.manifestPath, jobManifest);
   };
   await advance("ingested");
-  await writeJson(join(projectPath, "project.json"), {
-    schema_version: "1.0",
-    project_id: projectSlug,
-    latest_job_id: jobId,
-    source: { path: `raw/${sourceName}`, sha256: sourceHash },
-    profile: "polished-talking-head-v2",
-    rights_attestation: "workspace-attested",
-  });
 
   console.log(`[${jobId}] probing source`);
   const probe = await probeMedia(projectSource);
@@ -269,32 +226,26 @@ async function runEdit(args) {
   await writeAudioCutReviews(analysisAudio, [...editorialPlan.remove_ranges, ...editorialPlan.review_ranges], transcript.words, audioReviewPath, writeJson);
   await writeFile(join(analysisPath, "editorial-view.md"), formatEditorialView(editorialPlan.phrases), "utf8");
   await writeJson(join(planPath, "editorial-plan.json"), editorialPlan);
-  const identifiers = {
-    jobId,
-    projectPath: `/workspace/projects/${projectSlug}`,
-    sourcePath: `/workspace/projects/${projectSlug}/raw/${sourceName}`,
-    fcpxmlPath: `/workspace/projects/${projectSlug}/resolve/timeline.fcpxml`,
-    projectName,
-  };
+  const identifiers = jobIdentifiers(workspace, sourceRef);
   const plan = buildEditPlan(transcript, observations, probe, identifiers, editorialPlan);
   plan.operationPlan.target.render_final = options.renderFinal;
   await writeJson(join(planPath, "edit-decision-list.json"), plan.decisionList);
   await writeJson(join(planPath, "edit-plan.json"), plan.editPlan);
   await writeJson(join(planPath, "resolve-operation-plan.json"), plan.operationPlan);
-  await writeJson(join(projectPath, "chapters.json"), {
+  await writeJson(join(outputPath, "chapters.json"), {
     schema_version: "1.0",
     chapters: plan.editPlan.chapters,
   });
-  await writeFile(join(projectPath, "captions.srt"), buildSrt(transcript, plan.editPlan, probe), "utf8");
+  await writeFile(join(outputPath, "captions.srt"), buildSrt(transcript, plan.editPlan, probe), "utf8");
   const hostProjectRoot = process.env.HOST_PROJECT_ROOT;
   if (!hostProjectRoot) {
     throw new Error("HOST_PROJECT_ROOT is required to create a Resolve-importable FCPXML file.");
   }
-  const hostSourcePath = join(hostProjectRoot, "projects", projectSlug, "raw", sourceName);
-  const hostFcpXmlPath = join(hostProjectRoot, "projects", projectSlug, "resolve", "timeline.fcpxml");
+  const hostSourcePath = join(hostProjectRoot, "projects", projectSlug, sourceRef.path);
+  const hostFcpXmlPath = join(hostProjectRoot, "projects", projectSlug, workspace.editPath, "resolve", "timeline.fcpxml");
   await writeFile(
     join(visibleResolvePath, "timeline.fcpxml"),
-    createFcpXml(plan.editPlan, probe, { hostSourcePath, projectName }),
+    createFcpXml(plan.editPlan, probe, { hostSourcePath, projectName: identifiers.projectName }),
     "utf8",
   );
   await advance("planned");
@@ -314,16 +265,17 @@ async function runEdit(args) {
       console.log(`[${jobId}] rendering an MP4 preview with dialogue cleanup and chapter cards${musicPath ? " and ducked music" : ""}`);
       const renderResult = await renderFinalMedia({
         sourcePath: projectSource,
-        outputPath: join(projectPath, "final.mp4"),
+        outputPath: join(outputPath, "final.mp4"),
         plan: plan.editPlan,
         probe,
-        projectAssetsPath: join(projectPath, "assets"),
+        projectAssetsPath: join(outputPath, "assets"),
         musicPath,
       });
       await writeJson(join(resolvePath, "render-result.json"), renderResult);
       await advance("rendered");
-      console.log(`[${jobId}] preview render: ${join(projectPath, "final.mp4")}`);
+      console.log(`[${jobId}] preview render: ${join(outputPath, "final.mp4")}`);
     }
+    await publishJob(workspace, jobManifest);
     console.log(`[${jobId}] Resolve timeline handoff: ${hostFcpXmlPath}`);
     console.log(`[${jobId}] import the FCPXML to continue editing the cut timeline in Resolve.`);
     return;
@@ -338,6 +290,7 @@ async function runEdit(args) {
   await advance("validated");
   if (result.render_path) await advance("rendered");
   await advance("delivered");
+  await publishJob(workspace, jobManifest);
   console.log(`[${jobId}] Resolve timeline: ${result.timeline_name}`);
   if (result.voice_isolation?.applied) {
     console.log(`[${jobId}] native Voice Isolation enabled on audio track ${result.voice_isolation.track_index} at ${result.voice_isolation.amount}%`);
@@ -397,22 +350,6 @@ async function discoverSource(inbox) {
   if (files.length === 0) throw new Error(`No supported video found in ${inbox}.`);
   if (files.length > 1) throw new Error(`More than one video is in ${inbox}; pass --source explicitly.`);
   return files[0];
-}
-
-async function copySource(source, projectPath, sourceHash) {
-  const destinationDirectory = join(projectPath, "raw");
-  const originalName = basename(source);
-  const originalDestination = join(destinationDirectory, originalName);
-  if (await fileExists(originalDestination)) {
-    if ((await sha256(originalDestination)) === sourceHash) return originalName;
-    const extension = extname(originalName);
-    const stem = basename(originalName, extension);
-    const alternateName = `${stem}-${sourceHash.slice(0, 8)}${extension}`;
-    await copyFile(source, join(destinationDirectory, alternateName));
-    return alternateName;
-  }
-  await copyFile(source, originalDestination);
-  return originalName;
 }
 
 function printHelp() {

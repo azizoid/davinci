@@ -105,7 +105,7 @@ For a specific source:
 docker compose run --rm editor edit --source /workspace/work/inbox/your-video.mov
 ```
 
-The result is written to `projects/<video-slug>/resolve/timeline.fcpxml`.
+The result is written to `projects/<video-slug>/edits/<job-id>/resolve/timeline.fcpxml`. The command prints the job ID and the host path.
 
 If planning stops after saving `plan/editorial-plan.json`, resume that job without retranscribing or calling the planner again:
 
@@ -144,19 +144,20 @@ For a source named `your-video.mov`, outputs are written under:
 ```text
 projects/your-video/
 |-- raw/your-video.mov
-|-- final.mp4
-|-- captions.srt
-|-- chapters.json
-|-- assets/chapter-*.txt
-|-- project.json
-|-- resolve/timeline.fcpxml
+|-- project.json                      # latest published edit
+|-- edits/<job-id>/
+|   |-- final.mp4                     # when rendering is requested
+|   |-- captions.srt
+|   |-- chapters.json
+|   |-- assets/chapter-*.txt
+|   `-- resolve/timeline.fcpxml
 `-- .work/<job-id>/
     |-- analysis/editorial-view.md
     |-- plan/editorial-plan.json
     `-- resolve/
 ```
 
-The `.work/` directory contains private transcript, observation, decision, operation-plan, QC, and Resolve execution artifacts.
+The `.work/` directory contains private analysis, plans, and Resolve execution artifacts. Each job records the source copy and its SHA-256. Older jobs can recover the copy by matching their saved checksum. `project.json` points to the latest published edit, and earlier output folders stay available.
 
 ### Dry Run
 

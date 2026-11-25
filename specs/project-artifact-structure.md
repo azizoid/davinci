@@ -9,7 +9,21 @@
 - Paths stored in manifests SHOULD be relative to the repository or job root when practical.
 - Secrets MUST never be written into artifacts.
 
-## Repository Layout
+## Current CLI Layout
+
+The CLI groups work by video. Intake stays in `work/inbox/`. Existing project folders use this layout:
+
+```text
+projects/<slug>/
+|-- raw/                   # immutable source copies
+|-- .work/<job-id>/        # job.json, analysis, plans, execution records
+|-- edits/<job-id>/        # one revision of captions, chapters, handoff, optional render
+`-- project.json           # latest_job_id and latest_edit_path
+```
+
+Each job stores the relative source path and SHA-256. A legacy job without a path can recover the source by checksum from `raw/`. The project manifest advances after the requested outputs are written. The following sections describe the original job-oriented design and artifact responsibilities.
+
+## Original Repository Layout
 
 ```text
 .

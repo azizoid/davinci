@@ -16,6 +16,7 @@ projects/*/thumbnails/
 projects/*/shorts/
 projects/*/social/
 projects/*/.work/
+projects/*/edits/
 
 # Runtime workspaces and results from the initial layout.
 work/inbox/*
