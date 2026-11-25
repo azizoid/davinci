@@ -332,11 +332,6 @@ export function buildEditPlan(transcript, observations, probe, identifiers, edit
     ...decisions,
   ];
 
-  const projectPath = identifiers.projectPath;
-  const outputPath = `${projectPath}/final.mp4`;
-  const projectExportPath = `${projectPath}/resolve/${identifiers.projectName}.drp`;
-  const sourcePath = identifiers.sourcePath;
-
   return {
     decisionList: {
       schema_version: "1.0",
@@ -345,7 +340,7 @@ export function buildEditPlan(transcript, observations, probe, identifiers, edit
       decisions: decisionsWithKeep,
       editorial: editorialMetadata,
     },
-    editPlan: {
+    editPlan: upgradeEditPlan({
       schema_version: "1.0",
       plan_id: identifiers.jobId,
       source_timebase: probe.video.fps_expression,
@@ -354,41 +349,33 @@ export function buildEditPlan(transcript, observations, probe, identifiers, edit
       chapters: mapChapters(editorialPlan?.chapters || [], segments, probe),
       review_ranges: editorialPlan?.review_ranges || [],
       omitted_enhancements: [],
-    },
-    operationPlan: {
-      schema_version: "1.0",
-      plan_id: identifiers.jobId,
-      target: {
-        project_name: identifiers.projectName,
-        timeline_name: `${identifiers.projectName}-timeline`,
-        source_path: sourcePath,
-        output_path: outputPath,
-        project_export_path: projectExportPath,
-        fcpxml_path: identifiers.fcpxmlPath,
-      },
-      operations: [
-        { id: "op-create-project", type: "create_project" },
-        { id: "op-import-source", type: "import_source", source_path: sourcePath },
-        { id: "op-create-timeline", type: "create_timeline", timeline_name: `${identifiers.projectName}-timeline` },
-        ...segments.map((segment) => ({
-          id: `op-append-${segment.segment_id}`,
-          type: "append_source_range",
-          segment_id: segment.segment_id,
-          source_start_frame: segment.source_start_frame,
-          source_end_frame: segment.source_end_frame,
-          timeline_start_frame: segment.timeline_start_frame,
-        })),
-        { id: "op-render", type: "render", output_path: outputPath },
-        { id: "op-export-project", type: "export_project", output_path: projectExportPath },
-        { id: "op-export-fcpxml", type: "export_fcpxml", output_path: identifiers.fcpxmlPath },
-      ],
-      preconditions: ["Resolve is running", "external scripting is enabled", "source media is readable"],
-      expected_postconditions: ["dedicated project exists", "timeline matches edit plan", "render is decodable"],
-      segments,
-    },
+    }),
     keptWords: transcript.words,
     removedIntervals: intervals,
   };
+}
+
+export function upgradeEditPlan(plan) {
+  if (plan.schema_version === "1.1") return plan;
+  if (plan.schema_version !== "1.0") throw new Error("Unsupported edit plan version.");
+  const minimumDuration = Math.ceil(parseRational(plan.timeline_timebase) * 3);
+  let scale = 1;
+  let established = false;
+  const segments = plan.segments.map((segment) => {
+    if (segment.source_end_frame - segment.source_start_frame >= minimumDuration) {
+      if (established) scale = scale === 1 ? 1.15 : 1;
+      established = true;
+    }
+    return { ...segment, framing: { scale } };
+  });
+  const chapters = (plan.chapters || []).map((chapter) => {
+    const segment = segments[chapter.segment_index];
+    return {
+      ...chapter,
+      source_frame: segment.source_start_frame + chapter.timeline_start_frame - segment.timeline_start_frame,
+    };
+  });
+  return { ...plan, schema_version: "1.1", segments, chapters };
 }
 
 function mapChapters(chapters, segments, probe) {

@@ -1,7 +1,7 @@
 import { readdir, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 
-import { ensureDir, fileExists, run } from "./runtime.mjs";
+import { ensureDir, fileExists, parseRational, run } from "./runtime.mjs";
 
 const MUSIC_EXTENSIONS = new Set([".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"]);
 const FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
@@ -34,7 +34,7 @@ export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, pr
   if (musicPath) argumentsList.push("-stream_loop", "-1", "-i", musicPath);
 
   const filterParts = [];
-  const framesPerSecond = probe.video.fps;
+  const framesPerSecond = parseRational(plan.source_timebase);
   const chapterFiles = await writeChapterTitleFiles(plan.chapters || [], projectAssetsPath);
   filterParts.push(
     `[0:a:0]highpass=f=75,lowpass=f=15000,afftdn=nr=8:nf=-48:tn=1,` +
@@ -49,6 +49,13 @@ export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, pr
       `trim=start=${startSeconds}:end=${endSeconds}`,
       "setpts=PTS-STARTPTS",
     ];
+    const scale = segment.framing.scale;
+    if (scale !== 1) {
+      videoFilters.push(
+        `crop=w=trunc(iw/${scale}/2)*2:h=trunc(ih/${scale}/2)*2`,
+        `scale=${probe.video.width}:${probe.video.height}`,
+      );
+    }
     for (const chapterFile of chapterFiles.filter((chapter) => chapter.segment_index === index)) {
       const escapedTextPath = escapeFilterPath(chapterFile.path);
       const titleStart = chapterFile.segment_offset_seconds;
@@ -77,8 +84,9 @@ export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, pr
   if (musicPath) {
     filterParts.push(
       `[1:a:0]aresample=48000,volume=0.12,afade=t=in:st=0:d=1[music]`,
-      `[music][speech]sidechaincompress=threshold=0.025:ratio=8:attack=25:release=500[ducked]`,
-      `[speech][ducked]amix=inputs=2:duration=first:dropout_transition=2,alimiter=limit=0.95[aout]`,
+      `[speech]asplit=2[sidechain][dialogue]`,
+      `[music][sidechain]sidechaincompress=threshold=0.025:ratio=8:attack=25:release=500[ducked]`,
+      `[dialogue][ducked]amix=inputs=2:duration=first:dropout_transition=2,alimiter=limit=0.95[aout]`,
     );
   } else {
     filterParts.push("[speech]alimiter=limit=0.95[aout]");
@@ -93,7 +101,11 @@ export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, pr
     outputPath,
   );
   await run("ffmpeg", argumentsList);
-  return { output_path: outputPath, music_track: musicPath ? basename(musicPath) : null };
+  return { output_path: outputPath, music_track: musicPath ? basename(musicPath) : null, treatments: {
+    dialogue_cleanup: true,
+    chapter_cards: chapterFiles.length,
+    reframed_segments: segments.filter((segment) => segment.framing.scale !== 1).map((segment) => segment.segment_id),
+  } };
 }
 
 async function writeChapterTitleFiles(chapters, projectAssetsPath) {

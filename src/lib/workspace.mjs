@@ -77,7 +77,6 @@ export function jobIdentifiers(workspace, source) {
     jobId: workspace.jobId,
     projectPath: outputPath,
     sourcePath: `${projectPath}/${source.path}`,
-    fcpxmlPath: `${outputPath}/resolve/timeline.fcpxml`,
     projectName: `AI Edit - ${workspace.jobId}`,
   };
 }

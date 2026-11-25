@@ -1,7 +1,23 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 
-export async function executeResolve(operationPlan, bridgeUrl) {
+export function createResolveRequest(plan, identifiers, renderFinal) {
+  return {
+    schema_version: "1.1",
+    plan_id: plan.plan_id,
+    timeline_timebase: plan.timeline_timebase,
+    target: {
+      project_name: identifiers.projectName,
+      timeline_name: `${identifiers.projectName}-timeline`,
+      source_path: identifiers.sourcePath,
+      project_export_path: `${identifiers.projectPath}/resolve/${identifiers.projectName}.drp`,
+      render_path: renderFinal ? `${identifiers.projectPath}/final.mp4` : null,
+    },
+    segments: plan.segments,
+  };
+}
+
+export async function executeResolve(request, bridgeUrl) {
   let bridgeToken;
   try {
     bridgeToken = (await readFile(join(process.env.PROJECT_ROOT || process.cwd(), ".work", "resolve-bridge.token"), "utf8")).trim();
@@ -22,7 +38,7 @@ export async function executeResolve(operationPlan, bridgeUrl) {
         "content-type": "application/json",
         authorization: `Bearer ${bridgeToken}`,
       },
-      body: JSON.stringify(operationPlan),
+      body: JSON.stringify(request),
       signal: controller.signal,
     });
     const body = await response.text();

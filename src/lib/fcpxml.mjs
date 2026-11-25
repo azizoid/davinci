@@ -32,23 +32,8 @@ function xmlEscape(value) {
     .replaceAll("'", "&apos;");
 }
 
-function talkingHeadScale(segments, fps) {
-  const minimumDurationFrames = Math.ceil(fps * 3);
-  let punchIn = false;
-  let hasEstablishedComposition = false;
-
-  return segments.map((segment) => {
-    const duration = segment.source_end_frame - segment.source_start_frame;
-    if (duration >= minimumDurationFrames) {
-      if (hasEstablishedComposition) punchIn = !punchIn;
-      hasEstablishedComposition = true;
-    }
-    return punchIn ? "1.15 1.15" : null;
-  });
-}
-
 export function createFcpXml(editPlan, probe, options) {
-  const rateExpression = probe.video.fps_expression;
+  const rateExpression = editPlan.timeline_timebase;
   const rate = parseRate(rateExpression);
   const frameDuration = timeFromFrames(1, rateExpression);
   const sourceFrames = probe.video.frames || Math.ceil(probe.format.duration_s * probe.video.fps);
@@ -58,7 +43,6 @@ export function createFcpXml(editPlan, probe, options) {
   );
   const sourceName = basename(options.hostSourcePath);
   const sourceUrl = pathToFileURL(options.hostSourcePath).href;
-  const scales = talkingHeadScale(editPlan.segments, probe.video.fps);
   const clips = editPlan.segments
     .map((segment, index) => {
       const duration = segment.source_end_frame - segment.source_start_frame;
@@ -66,13 +50,12 @@ export function createFcpXml(editPlan, probe, options) {
       const chapterMarkers = (editPlan.chapters || [])
         .filter((chapter) => chapter.segment_index === index)
         .map((chapter) => {
-          const framesPerSecond = rate.numerator / rate.denominator;
-          const chapterFrame = Math.floor((chapter.source_start_ms / 1000) * framesPerSecond + 1e-7);
-          const chapterTime = timeFromFrames(chapterFrame, rateExpression);
+          const chapterTime = timeFromFrames(chapter.source_frame, rateExpression);
           return `        <chapter-marker start="${chapterTime}" duration="${frameDuration}" value="${xmlEscape(chapter.title)}" posterOffset="${chapterTime}" />`;
         });
+      const scale = segment.framing.scale;
       const children = [
-        scales[index] ? `        <adjust-transform scale="${scales[index]}" />` : null,
+        scale !== 1 ? `        <adjust-transform scale="${scale} ${scale}" />` : null,
         ...chapterMarkers,
       ].filter(Boolean);
       if (!children.length) return `      <asset-clip ${attributes} />`;

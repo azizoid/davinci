@@ -23,10 +23,10 @@
 
 ## Phase 3 — Canonical timeline and adapters
 
-- [ ] Make `edit-plan.json` the saved description of ordered frame ranges, chapter positions, and per-segment framing. Keep format-specific audio and title treatments explicit in each adapter's delivery result.
-- [ ] Make FCPXML and the FFmpeg preview use planned framing. Send the Resolve bridge one timeline request containing target, timing, framing, and segments, with optional render settings. Record which transformations the bridge applies or skips.
-- [ ] Resume from the saved canonical plan when available. Allow older plans to be upgraded deterministically from their saved segments. Verify fractional frame rates and confirm the same segment framing reaches all three adapters.
-- [ ] Commit as `refactor: derive delivery outputs from one timeline plan`.
+- [x] Make `edit-plan.json` the saved description of ordered frame ranges, chapter positions, and per-segment framing. Keep format-specific audio and title treatments explicit in each adapter's delivery result.
+- [x] Make FCPXML and the FFmpeg preview use planned framing. Send the Resolve bridge one timeline request containing target, timing, framing, and segments, with optional render settings. Record which transformations the bridge applies or skips.
+- [x] Resume from the saved canonical plan when available. Allow older plans to be upgraded deterministically from their saved segments. Verify fractional frame rates and confirm the same segment framing reaches all three adapters.
+- [x] Commit as `refactor: derive delivery outputs from one timeline plan`.
 
 ## Phase 4 — Delivery checks
 

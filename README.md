@@ -23,7 +23,7 @@ The current implementation performs:
 4. Compact transcript and observation view for the editorial planner.
 5. Structured content selection for hook, context, main points, redundancy, tangents, and conclusion.
 6. Safe filler, repetition, and pause cleanup within selected content.
-7. A frame-aware Resolve operation plan and FCPXML timeline file.
+7. A saved frame-aware edit plan that drives the FCPXML, optional preview, and Resolve bridge.
 8. Speaker-paced cut timing, AI chapter data, captions, and private execution artifacts.
 
 The editorial planner uses a hosted text model. Only transcript text, timestamps, and observations are sent to it; the raw video stays local.
@@ -135,7 +135,7 @@ docker compose run --rm -e RESOLVE_MODE=bridge editor edit --source /workspace/w
 
 Bridge mode creates and saves an editable Resolve project and timeline, then applies native Voice Isolation to audio track 1 at 70%. It does not render an MP4 unless `--render-final` is added. If Voice Isolation is unavailable in the installed edition or version, the timeline is still created and the command reports that the effect was skipped.
 
-The current profile preserves the speaker's measured cadence and selects coherent thought-level content. Chapter titles are written to `chapters.json`. The default FCPXML handoff is the source-grounded cut timeline; import it into Resolve to add audio processing, music, and graphic treatments before rendering. Use bridge mode to apply native Voice Isolation automatically.
+The current profile preserves the speaker's measured cadence and selects coherent thought-level content. FCPXML, the FFmpeg preview, and bridge mode read the saved cuts and punch-ins from `plan/edit-plan.json`. Chapter titles are written to `chapters.json`. FCPXML includes chapter markers, and previews include chapter cards. Bridge mode records whether Resolve applied the requested punch-ins and Voice Isolation.
 
 The planner reviews word timestamps and neighboring gaps. Clear cleanup is applied, while ambiguous passages remain in the editable timeline and are recorded as review decisions rather than causing the run to fail. Word-labeled waveform images are saved under each job's `analysis/audio-cut-reviews/` folder. Filler words and repetitions are not removed by an unconditional post-processing rule.
 

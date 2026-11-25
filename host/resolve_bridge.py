@@ -5,8 +5,9 @@ import json
 import hmac
 import os
 import secrets
-import sys
 import time
+from fractions import Fraction
+from threading import Lock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -29,6 +30,7 @@ def create_bridge_token() -> str:
 
 
 BRIDGE_TOKEN = create_bridge_token()
+EXECUTION_LOCK = Lock()
 
 
 def resolve_path(container_path: str) -> Path:
@@ -95,14 +97,65 @@ def choose_render_codec(project):
     return format_name, codec_name
 
 
+def frame_rate(host_object):
+    get_settings = getattr(host_object, "GetSettings", None)
+    if callable(get_settings):
+        return get_settings().get("timelineFrameRate")
+    return host_object.GetSetting("timelineFrameRate")
+
+
+def set_frame_rate(project, rate):
+    value = f"{float(Fraction(rate)):.3f}".rstrip("0").rstrip(".")
+    set_settings = getattr(project, "SetSettings", None)
+    if callable(set_settings):
+        return set_settings({"timelineFrameRate": value})
+    return project.SetSetting("timelineFrameRate", value)
+
+
+def find_timeline(project, name):
+    for index in range(1, project.GetTimelineCount() + 1):
+        timeline = project.GetTimelineByIndex(index)
+        if timeline and timeline.GetName() == name:
+            return timeline
+    return None
+
+
+def apply_framing(timeline, segments, reuse):
+    items = sorted(timeline.GetItemListInTrack("video", 1) or [], key=lambda item: item.GetStart())
+    applied, skipped = [], []
+    for index, segment in enumerate(segments):
+        scale = segment["framing"]["scale"]
+        if scale == 1:
+            continue
+        try:
+            item = items[index] if len(items) == len(segments) else None
+            if item is None or reuse:
+                skipped.append(segment["segment_id"])
+                continue
+            set_properties = getattr(item, "SetProperties", None)
+            if callable(set_properties):
+                success = set_properties({"ZoomX": scale, "ZoomY": scale})
+            else:
+                success = item.SetProperty("ZoomX", scale) and item.SetProperty("ZoomY", scale)
+            (applied if success else skipped).append(segment["segment_id"])
+        except Exception:
+            skipped.append(segment["segment_id"])
+    return {"reframed_segments": applied, "skipped_segments": skipped, "chapter_markers": "sidecar"}
+
+
 def execute(plan):
+    if plan["schema_version"] != "1.1":
+        raise ValueError("Unsupported timeline request version.")
     target = plan["target"]
     source_path = resolve_path(target["source_path"])
-    output_path = resolve_path(target["output_path"])
+    output_path = resolve_path(target["render_path"]) if target.get("render_path") else None
     project_export_path = resolve_path(target["project_export_path"])
     project_export_path.parent.mkdir(parents=True, exist_ok=True)
-    if not source_path.exists():
+    if not source_path.is_file():
         raise RuntimeError(f"Resolve source does not exist: {source_path}")
+    segments = plan["segments"]
+    if not segments:
+        raise RuntimeError("Timeline request contains no kept source segments.")
 
     resolve = connect_resolve()
     project_manager = resolve.GetProjectManager()
@@ -112,61 +165,39 @@ def execute(plan):
         project = project_manager.LoadProject(project_name)
     else:
         project = project_manager.CreateProject(project_name)
-    if project is None:
+        if project and not set_frame_rate(project, plan["timeline_timebase"]):
+            current = str(frame_rate(project)).split()[0]
+            if abs(float(current) - float(Fraction(plan["timeline_timebase"]))) > 0.005:
+                raise RuntimeError("Resolve could not set the requested timeline frame rate.")
+    if not project:
         raise RuntimeError(f"Could not create or load Resolve project: {project_name}")
 
-    media_pool = project.GetMediaPool()
-    imported = media_pool.ImportMedia([{"FilePath": str(source_path)}])
-    if not imported:
-        raise RuntimeError(f"Resolve could not import source media: {source_path}")
-    media_item = imported[0]
-    segments = plan.get("segments") or []
-    if not segments:
-        raise RuntimeError("Operation plan contains no kept source segments.")
-
     timeline_name = target["timeline_name"]
-    timeline = media_pool.CreateTimelineFromClips(
-        timeline_name,
-        [
-            {
-                "mediaPoolItem": media_item,
-                "startFrame": segments[0]["source_start_frame"],
-                "endFrame": segments[0]["source_end_frame"] - 1,
-            }
-        ],
-    )
-    if timeline is None:
+    timeline = find_timeline(project, timeline_name)
+    reused = timeline is not None
+    if not reused:
+        media_pool = project.GetMediaPool()
+        imported = media_pool.ImportMedia([{"FilePath": str(source_path)}])
+        if not imported:
+            raise RuntimeError(f"Resolve could not import source media: {source_path}")
         timeline = media_pool.CreateEmptyTimeline(timeline_name)
         if timeline is None:
             raise RuntimeError(f"Could not create Resolve timeline: {timeline_name}")
-        for segment in segments:
-            appended = media_pool.AppendToTimeline(
-                [
-                    {
-                        "mediaPoolItem": media_item,
-                        "startFrame": segment["source_start_frame"],
-                        "endFrame": segment["source_end_frame"] - 1,
-                        "recordFrame": segment["timeline_start_frame"],
-                    }
-                ]
-            )
-            if not appended:
-                raise RuntimeError(f"Could not append {segment['segment_id']} to Resolve timeline.")
-    else:
-        for segment in segments[1:]:
-            appended = media_pool.AppendToTimeline(
-                [
-                    {
-                        "mediaPoolItem": media_item,
-                        "startFrame": segment["source_start_frame"],
-                        "endFrame": segment["source_end_frame"] - 1,
-                        "recordFrame": segment["timeline_start_frame"],
-                    }
-                ]
-            )
-            if not appended:
-                raise RuntimeError(f"Could not append {segment['segment_id']} to Resolve timeline.")
+        project.SetCurrentTimeline(timeline)
+        origin = timeline.GetStartFrame()
+        clips = [
+            {
+                "mediaPoolItem": imported[0],
+                "startFrame": segment["source_start_frame"],
+                "endFrame": segment["source_end_frame"] - 1,
+                "recordFrame": origin + segment["timeline_start_frame"],
+            }
+            for segment in segments
+        ]
+        if not media_pool.AppendToTimeline(clips):
+            raise RuntimeError("Could not append the planned source ranges to the Resolve timeline.")
 
+    treatments = apply_framing(timeline, segments, reused)
     project.SetCurrentTimeline(timeline)
     voice_isolation = {
         "requested": True,
@@ -202,9 +233,10 @@ def execute(plan):
         "timeline_name": timeline_name,
         "project_export_path": str(project_export_path),
         "voice_isolation": voice_isolation,
+        "treatments": treatments,
         "timeline_snapshot": snapshot_timeline(timeline),
     }
-    if target.get("render_final"):
+    if output_path is not None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
         format_name, codec_name = choose_render_codec(project)
         render_settings = {
@@ -280,7 +312,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             size = int(self.headers.get("Content-Length", "0"))
             plan = json.loads(self.rfile.read(size))
-            self.send_json(200, execute(plan))
+            with EXECUTION_LOCK:
+                result = execute(plan)
+            self.send_json(200, result)
         except Exception as error:
             self.send_json(500, {"ok": False, "error": str(error)})
 
