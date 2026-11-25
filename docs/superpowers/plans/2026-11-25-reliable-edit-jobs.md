@@ -16,10 +16,10 @@
 
 ## Phase 2 — Shared workflow and checkpoints
 
-- [ ] Move orchestration into `src/lib/pipeline.mjs` so the CLI only loads configuration, parses options, dispatches, and reports errors. Consolidate shared manifest, checkpoint, plan, and handoff writes.
-- [ ] Record delivery settings and the last successful stage. Save the editorial response before waveform generation. `replan` creates a new revision from verified analysis and prepares an FCPXML handoff. `resume` reuses saved work and finishes the configured delivery without another model call. Older jobs retain the FCPXML default.
-- [ ] Verify that incomplete jobs resume from a saved editorial plan and completed jobs can be reopened without rewriting their published files. Confirm failures preserve the previous checkpoint and published revision.
-- [ ] Commit as `refactor: share the edit job workflow`.
+- [x] Move orchestration into `src/lib/pipeline.mjs` so the CLI only loads configuration, parses options, dispatches, and reports errors. Consolidate shared manifest, checkpoint, plan, and handoff writes.
+- [x] Record delivery settings and the last successful stage. Save the editorial response before waveform generation. `replan` creates a new revision from verified analysis and prepares an FCPXML handoff. `resume` reuses saved work and finishes the configured delivery without another model call. Older jobs retain the FCPXML default.
+- [x] Verify that incomplete jobs resume from a saved editorial plan and completed jobs can be reopened without rewriting their published files. Confirm failures preserve the previous checkpoint and published revision.
+- [x] Commit as `refactor: share the edit job workflow`.
 
 ## Phase 3 — Canonical timeline and adapters
 

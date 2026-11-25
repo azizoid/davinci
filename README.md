@@ -113,6 +113,8 @@ If planning stops after saving `plan/editorial-plan.json`, resume that job witho
 docker compose run --rm editor resume --project <video-slug> --job <job-id>
 ```
 
+Resume uses that job's saved delivery mode and render settings. It prints the existing output paths for a completed job. Use `replan --project <video-slug> --job <job-id>` to make a new FCPXML revision from saved transcription.
+
 ### Optional Studio Bridge
 
 The native bridge can build the timeline directly in Resolve and apply Voice Isolation to the dialogue track. Voice Isolation automation requires DaVinci Resolve Studio 20.1 or later; the default FCPXML path remains available for other setups.
