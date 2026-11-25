@@ -145,7 +145,7 @@ test("FCPXML uses host media paths and frame-accurate clips", () => {
     projectName: "AI Edit - test",
   });
   assert.match(xml, /version="1\.10"/u);
-  assert.match(xml, /file:\/\/\/Users\/test\/projects\/test\/raw\/source\.mov/u);
+  assert.match(xml, /<media-rep kind="original-media" src="file:\/\/\/Users\/test\/projects\/test\/raw\/source\.mov"/u);
   assert.match(xml, /<asset-clip /u);
   assert.match(xml, /frameDuration="1\/30s"/u);
 });

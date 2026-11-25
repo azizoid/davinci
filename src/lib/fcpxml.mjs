@@ -1,5 +1,6 @@
 import { basename } from "node:path";
 import { pathToFileURL } from "node:url";
+import { sourceFrameCount } from "./plan.mjs";
 
 function gcd(left, right) {
   let a = Math.abs(left);
@@ -36,7 +37,7 @@ export function createFcpXml(editPlan, probe, options) {
   const rateExpression = editPlan.timeline_timebase;
   const rate = parseRate(rateExpression);
   const frameDuration = timeFromFrames(1, rateExpression);
-  const sourceFrames = probe.video.frames || Math.ceil(probe.format.duration_s * probe.video.fps);
+  const sourceFrames = sourceFrameCount(probe);
   const timelineFrames = editPlan.segments.reduce(
     (total, segment) => total + segment.source_end_frame - segment.source_start_frame,
     0,
@@ -68,7 +69,9 @@ export function createFcpXml(editPlan, probe, options) {
 <fcpxml version="1.10">
   <resources>
     <format id="r1" name="AI Edit ${rate.numerator}/${rate.denominator}" frameDuration="${frameDuration}" width="${probe.video.width}" height="${probe.video.height}" />
-    <asset id="r2" name="${xmlEscape(sourceName)}" src="${xmlEscape(sourceUrl)}" start="0s" duration="${timeFromFrames(sourceFrames, rateExpression)}" hasVideo="1" hasAudio="1" format="r1" />
+    <asset id="r2" name="${xmlEscape(sourceName)}" start="0s" duration="${timeFromFrames(sourceFrames, rateExpression)}" hasVideo="1" hasAudio="1" format="r1">
+      <media-rep kind="original-media" src="${xmlEscape(sourceUrl)}" />
+    </asset>
   </resources>
   <library>
     <event name="${xmlEscape(options.projectName)}">

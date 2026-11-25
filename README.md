@@ -151,15 +151,19 @@ projects/your-video/
 |   |-- final.mp4                     # when rendering is requested
 |   |-- captions.srt
 |   |-- chapters.json
+|   |-- delivery.json                 # output inventory and status
 |   |-- assets/chapter-*.txt
 |   `-- resolve/timeline.fcpxml
 `-- .work/<job-id>/
     |-- analysis/editorial-view.md
     |-- plan/editorial-plan.json
+    |-- validation/qc-report.json
     `-- resolve/
 ```
 
 The `.work/` directory contains private analysis, plans, and Resolve execution artifacts. Each job records the source copy and its SHA-256. Older jobs can recover the copy by matching their saved checksum. `project.json` points to the latest published edit, and earlier output folders stay available.
+
+**Handoff ready** means the FCPXML file's source reference and clip timing passed checks against the saved edit plan. Import it in Resolve to inspect the timeline. Bridge mode verifies the observed audio and video cuts before publishing. Preview and Resolve render checks confirm audio and video streams and compare duration with the plan. Review playback in Resolve or a player for editorial and visual quality.
 
 ### Dry Run
 

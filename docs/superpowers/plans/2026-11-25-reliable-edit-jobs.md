@@ -30,7 +30,11 @@
 
 ## Phase 4 — Delivery checks
 
-- [ ] Check plan continuity and source bounds before output. Verify that the FCPXML handoff has the expected clip ranges and source reference, and keep its status distinct from confirmed import.
-- [ ] Compare the bridge snapshot to the planned source ranges and timeline positions. Probe a requested render for audio, video, and expected duration. Persist check results and an output inventory before publishing a revision.
-- [ ] Verify that a mismatched bridge snapshot or bad render fails delivery, and that valid FCPXML and preview outputs produce the right report. Exercise Resolve with a disposable project if a suitable runtime is available.
-- [ ] Commit as `feat: verify timeline and render delivery`.
+- [x] Check plan continuity and source bounds before output. Verify that the FCPXML handoff has the expected clip ranges and source reference, and keep its status distinct from confirmed import.
+- [x] Compare the bridge snapshot to the planned source ranges and timeline positions. Probe a requested render for audio, video, and expected duration. Persist check results and an output inventory before publishing a revision.
+- [x] Verify that a mismatched bridge snapshot or bad render fails delivery, and that valid FCPXML and preview outputs produce the right report. Exercise Resolve with a disposable project if a suitable runtime is available.
+- [x] Commit as `feat: verify timeline and render delivery`.
+
+## Verification record
+
+The fixture workflow verified source and revision isolation, resume after a failed render, the FCPXML file, and publication after valid preview and bridge results. It also verified that a bad render duration or mismatched bridge snapshot leaves the previous revision selected. The delivery check tests pass independently. The full suite has three existing editorial timing failures reproduced on checkpoint `721769c`. The installed Resolve scripting runtime returned no live connection, and the local Docker daemon was unavailable.

@@ -231,6 +231,12 @@ function buildRemovalDecisions(observationSet, durationMs, { allowSpeechCleanup 
   return { decisions, intervals: mergeIntervals(intervals), durationMs };
 }
 
+export function sourceFrameCount(probe) {
+  if (Number.isSafeInteger(probe.video.frames) && probe.video.frames > 0) return probe.video.frames;
+  const duration = probe.video.duration_s > 0 ? probe.video.duration_s : probe.format.duration_s;
+  return Math.ceil(duration * probe.video.fps - 1e-7);
+}
+
 export function buildEditPlan(transcript, observations, probe, identifiers, editorialPlan = null) {
   const durationMs = Math.ceil(probe.format.duration_s * 1000);
   const heuristic = buildRemovalDecisions(observations, durationMs, { allowSpeechCleanup: !editorialPlan });
@@ -298,26 +304,38 @@ export function buildEditPlan(transcript, observations, probe, identifiers, edit
     sourceRanges = complementIntervals(intervals, durationMs);
   }
 
-  const segments = sourceRanges
-    .map((range, index) => {
-      const coords = coordinates(range.start_ms, range.end_ms, probe);
-      return {
-        segment_id: `segment-${String(index + 1).padStart(6, "0")}`,
-        decision_id: "decision-keep-source-range",
-        source_id: "source-001",
-        source_start_frame: coords.start_frame,
-        source_end_frame: coords.end_frame,
-        source_start_ms: coords.start_ms,
-        source_end_ms: coords.end_ms,
-        audio_start_sample: coords.start_sample,
-        audio_end_sample: coords.end_sample,
-        timeline_start_frame: sourceRanges
-          .slice(0, index)
-          .reduce((sum, previous) => sum + coordinates(previous.start_ms, previous.end_ms, probe).end_frame - coordinates(previous.start_ms, previous.end_ms, probe).start_frame, 0),
-        role: "dialogue",
-      };
-    })
-    .filter((segment) => segment.source_end_frame > segment.source_start_frame);
+  const frameLimit = sourceFrameCount(probe);
+  const segments = [];
+  let timelineStart = 0;
+  for (const range of sourceRanges) {
+    const coords = coordinates(range.start_ms, range.end_ms, probe);
+    const end = Math.min(coords.end_frame, frameLimit);
+    if (end <= coords.start_frame) continue;
+    const previous = segments.at(-1);
+    if (previous && coords.start_frame < previous.source_end_frame) {
+      if (end > previous.source_end_frame) {
+        timelineStart += end - previous.source_end_frame;
+        previous.source_end_frame = end;
+        previous.source_end_ms = coords.end_ms;
+        previous.audio_end_sample = coords.end_sample;
+      }
+      continue;
+    }
+    segments.push({
+      segment_id: `segment-${String(segments.length + 1).padStart(6, "0")}`,
+      decision_id: "decision-keep-source-range",
+      source_id: "source-001",
+      source_start_frame: coords.start_frame,
+      source_end_frame: end,
+      source_start_ms: coords.start_ms,
+      source_end_ms: coords.end_ms,
+      audio_start_sample: coords.start_sample,
+      audio_end_sample: coords.end_sample,
+      timeline_start_frame: timelineStart,
+      role: "dialogue",
+    });
+    timelineStart += end - coords.start_frame;
+  }
 
   const decisionsWithKeep = [
     {

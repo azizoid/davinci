@@ -32,6 +32,7 @@ export async function probeMedia(sourcePath) {
       fps_expression: video.r_frame_rate || video.avg_frame_rate,
       time_base: video.time_base,
       start_time_s: Number(video.start_time ?? 0),
+      duration_s: video.duration ? Number(video.duration) : null,
       frames: video.nb_frames ? Number(video.nb_frames) : null,
     },
     audio: {

@@ -23,6 +23,8 @@ projects/<slug>/
 
 Each job stores the relative source path and SHA-256. A legacy job without a path can recover the source by checksum from `raw/`. The project manifest advances after the requested outputs are written. The following sections describe the original job-oriented design and artifact responsibilities.
 
+The current `plan/edit-plan.json` holds source and timeline frames, chapter locations, and framing. Bridge mode derives `plan/resolve-request.json` from it. Each revision's `delivery.json` lists its outputs and status. The private `validation/qc-report.json` records the checks, including a failed check if it stopped delivery.
+
 ## Original Repository Layout
 
 ```text

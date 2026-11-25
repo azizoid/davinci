@@ -2,6 +2,7 @@ import { copyFile, mkdir, readFile, rmdir, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
 
 import { writeAudioCutReviews } from "./audio-review.mjs";
+import { trackDeliveryChecks, verifyEditPlan, verifyFcpXml, verifyProjectExport, verifyRender, verifyResolveSnapshot } from "./delivery-checks.mjs";
 import { createEditorialPlan } from "./editor.mjs";
 import { createFcpXml } from "./fcpxml.mjs";
 import { buildEditPlan, buildObservations, buildSrt, upgradeEditPlan } from "./plan.mjs";
@@ -196,7 +197,8 @@ async function deliver(root, workspace, job, { transcript, observations, probe }
   const hostRoot = process.env.HOST_PROJECT_ROOT || (root !== "/workspace" ? root : null);
   if (!hostRoot) throw new Error("HOST_PROJECT_ROOT is required to create a Resolve-importable FCPXML file.");
   const hostSourcePath = join(hostRoot, "projects", workspace.projectSlug, job.source.path);
-  const hostTimelinePath = join(hostRoot, "projects", workspace.projectSlug, workspace.editPath, "resolve", "timeline.fcpxml");
+  const hostOutputPath = join(hostRoot, "projects", workspace.projectSlug, workspace.editPath);
+  const checks = trackDeliveryChecks(join(workspace.jobPath, "validation", "qc-report.json"), job.job_id);
 
   const editPlanPath = join(planPath, "edit-plan.json");
   let editPlan;
@@ -208,6 +210,7 @@ async function deliver(root, workspace, job, { transcript, observations, probe }
     editPlan = compiled.editPlan;
     await writeJson(join(planPath, "edit-decision-list.json"), compiled.decisionList);
   }
+  const timing = await checks.check("edit_plan", () => verifyEditPlan(editPlan, probe));
   await writeJson(editPlanPath, editPlan);
   await writeFile(join(analysisPath, "editorial-view.md"), formatEditorialView(editorialPlan.phrases || []), "utf8");
   const audioPath = join(analysisPath, "audio.wav");
@@ -220,52 +223,74 @@ async function deliver(root, workspace, job, { transcript, observations, probe }
   await ensureDir(join(outputPath, "resolve"));
   await writeJson(join(outputPath, "chapters.json"), { schema_version: "1.0", chapters: editPlan.chapters });
   await writeFile(join(outputPath, "captions.srt"), buildSrt(transcript, editPlan, probe), "utf8");
-  await writeFile(join(outputPath, "resolve", "timeline.fcpxml"), createFcpXml(editPlan, probe, { hostSourcePath, projectName: identifiers.projectName }), "utf8");
+  const timelinePath = join(outputPath, "resolve", "timeline.fcpxml");
+  await writeFile(timelinePath, createFcpXml(editPlan, probe, { hostSourcePath, projectName: identifiers.projectName }), "utf8");
   await checkpoint(workspace, job, "planned");
+  await checks.check("fcpxml_handoff", () => verifyFcpXml(timelinePath, editPlan, hostSourcePath, timing.frames));
   console.log(`[${job.job_id}] planned ${editPlan.segments.length} kept segments`);
 
   const delivery = {
     job_id: job.job_id,
     mode,
     status: settings.dry_run ? "dry_run" : "handoff_ready",
-    fcpxml_path: hostTimelinePath,
+    fcpxml_path: join(hostOutputPath, "resolve", "timeline.fcpxml"),
     treatments: { fcpxml: { framing: "planned", chapter_markers: editPlan.chapters.length } },
   };
+  const outputs = ["captions.srt", "chapters.json", "resolve/timeline.fcpxml"];
   if (!settings.dry_run && mode === "bridge") {
     const bridgeUrl = bridgeOverride || process.env.RESOLVE_BRIDGE_URL;
     if (!bridgeUrl) throw new Error("RESOLVE_BRIDGE_URL is required for bridge mode.");
     const request = createResolveRequest(editPlan, identifiers, settings.render_final);
     await writeJson(join(planPath, "resolve-request.json"), request);
-    const resultPath = join(resolvePath, "execution-result.json");
-    const result = (await fileExists(resultPath))
-      ? await readJson(resultPath)
-      : await executeResolve(request, bridgeUrl);
-    await writeJson(resultPath, result);
-    await writeJson(join(resolvePath, "timeline-snapshot.json"), result.timeline_snapshot || result);
-    await checkpoint(workspace, job, "timeline_built");
-    delivery.status = "resolve_project_ready";
-    delivery.project_export_path = result.project_export_path;
+    let result;
+    await checks.check("resolve_timeline", async () => {
+      result = await executeResolve(request, bridgeUrl);
+      await writeJson(join(resolvePath, "execution-result.json"), result);
+      await writeJson(join(resolvePath, "timeline-snapshot.json"), result.timeline_snapshot || result);
+      await checkpoint(workspace, job, "timeline_built");
+      return verifyResolveSnapshot(result, editPlan, timing.frame_rate);
+    });
+    const exportFile = `resolve/${basename(request.target.project_export_path)}`;
+    await checks.check("resolve_project_export", () => verifyProjectExport(join(outputPath, exportFile)));
+    await checkpoint(workspace, job, "timeline_verified");
+    delivery.status = "resolve_timeline_verified";
+    delivery.project_export_path = join(hostOutputPath, exportFile);
+    outputs.push(exportFile);
     delivery.treatments.bridge = result.treatments;
-    if (result.render_path) {
-      delivery.render_path = result.render_path;
+    if (settings.render_final) {
       await checkpoint(workspace, job, "rendered");
+      await checks.check("resolve_render", () => verifyRender(join(outputPath, "final.mp4"), timing));
+      await checkpoint(workspace, job, "render_verified");
+      delivery.status = "resolve_render_verified";
+      delivery.render_path = join(hostOutputPath, "final.mp4");
+      outputs.push("final.mp4");
     }
     if (result.voice_isolation?.message) console.warn(`[${job.job_id}] ${result.voice_isolation.message}`);
   } else if (!settings.dry_run && settings.render_final) {
-    const render = await renderFinalMedia({
-      sourcePath: join(workspace.projectPath, job.source.path),
-      outputPath: join(outputPath, "final.mp4"),
-      plan: editPlan,
-      probe,
-      projectAssetsPath: join(outputPath, "assets"),
-      musicPath: settings.music_path,
+    const renderPath = join(outputPath, "final.mp4");
+    await checks.check("preview_render", async () => {
+      const render = await renderFinalMedia({
+        sourcePath: join(workspace.projectPath, job.source.path),
+        outputPath: renderPath,
+        plan: editPlan,
+        probe,
+        projectAssetsPath: join(outputPath, "assets"),
+        musicPath: settings.music_path,
+      });
+      await writeJson(join(resolvePath, "render-result.json"), render);
+      delivery.treatments.preview = render.treatments;
+      await checkpoint(workspace, job, "rendered");
+      return verifyRender(renderPath, timing);
     });
-    await writeJson(join(resolvePath, "render-result.json"), render);
-    delivery.render_path = render.output_path;
-    delivery.treatments.preview = render.treatments;
-    await checkpoint(workspace, job, "rendered");
+    await checkpoint(workspace, job, "render_verified");
+    delivery.status = "preview_verified";
+    delivery.render_path = join(hostOutputPath, "final.mp4");
+    outputs.push("final.mp4");
   }
 
+  await checks.finish();
+  const { job_id, status, treatments } = delivery;
+  await writeJson(join(outputPath, "delivery.json"), { schema_version: "1.0", job_id, mode, status, outputs, treatments });
   job.delivery = delivery;
   await finish(workspace, job);
   return delivery;

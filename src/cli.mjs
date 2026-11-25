@@ -13,6 +13,7 @@ async function main() {
   const commands = { edit: runEdit, replan: runReplan, resume: runResume };
   if (!Object.hasOwn(commands, command)) throw new Error(`Unknown command '${command}'.`);
   const result = await commands[command](PROJECT_ROOT, parseArgs(args));
+  console.log(`[${result.job_id}] delivery status: ${result.status.replaceAll("_", " ")}`);
   console.log(`[${result.job_id}] Resolve timeline handoff: ${result.fcpxml_path}`);
   if (result.project_export_path) console.log(`[${result.job_id}] Resolve project export: ${result.project_export_path}`);
   if (result.render_path) console.log(`[${result.job_id}] rendered: ${result.render_path}`);

@@ -63,19 +63,25 @@ def snapshot_timeline(timeline):
         except Exception:
             track_items = []
         for item in track_items:
+            media = item.GetMediaPoolItem()
+            media_path = media.GetClipProperty("File Path") if media else None
             items.append(
                 {
                     "track_type": track_type,
                     "name": item.GetName(),
                     "start_frame": item.GetStart(),
                     "end_frame": item.GetEnd(),
+                    "duration_frames": item.GetDuration(),
                     "source_start_frame": item.GetSourceStartFrame(),
                     "source_end_frame": item.GetSourceEndFrame(),
+                    "source_path": str(Path(media_path).resolve()) if media_path else None,
                 }
             )
     return {
         "timeline_name": timeline.GetName(),
         "timeline_id": timeline.GetUniqueId(),
+        "start_frame": timeline.GetStartFrame(),
+        "frame_rate": frame_rate(timeline),
         "items": items,
     }
 
@@ -232,6 +238,7 @@ def execute(plan):
         "project_name": project_name,
         "timeline_name": timeline_name,
         "project_export_path": str(project_export_path),
+        "source_path": str(source_path),
         "voice_isolation": voice_isolation,
         "treatments": treatments,
         "timeline_snapshot": snapshot_timeline(timeline),
