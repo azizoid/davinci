@@ -110,10 +110,10 @@ function validateMode(mode) {
   return mode;
 }
 
-export async function runEdit(root, options) {
+export async function runEdit(root, options, projectRoot = root) {
   requireMediaRights();
   const mode = validateMode(options.resolveMode || process.env.RESOLVE_MODE || "fcpxml");
-  const source = options.source ? resolve(options.source) : await discoverSource(join(root, "work", "inbox"));
+  const source = options.source ? resolve(options.source) : await discoverSource(projectRoot, root);
   if (!(await fileExists(source))) throw new Error(`Source file does not exist: ${source}`);
   const workspace = jobWorkspace(root, slugify(options.project || basename(source, extname(source))));
   const sourceRef = await storeSource(workspace, source);
@@ -194,7 +194,7 @@ async function deliver(root, workspace, job, { transcript, observations, probe }
   const settings = job.settings;
   const mode = validateMode(settings.resolve_mode);
   const identifiers = jobIdentifiers(workspace, job.source);
-  const hostRoot = process.env.HOST_PROJECT_ROOT || (root !== "/workspace" ? root : null);
+  const hostRoot = root === "/video-data" ? process.env.HOST_PROJECT_ROOT : root;
   if (!hostRoot) throw new Error("HOST_PROJECT_ROOT is required to create a Resolve-importable FCPXML file.");
   const hostSourcePath = join(hostRoot, "projects", workspace.projectSlug, job.source.path);
   const hostOutputPath = join(hostRoot, "projects", workspace.projectSlug, workspace.editPath);
@@ -244,7 +244,7 @@ async function deliver(root, workspace, job, { transcript, observations, probe }
     await writeJson(join(planPath, "resolve-request.json"), request);
     let result;
     await checks.check("resolve_timeline", async () => {
-      result = await executeResolve(request, bridgeUrl);
+      result = await executeResolve(request, bridgeUrl, root);
       await writeJson(join(resolvePath, "execution-result.json"), result);
       await writeJson(join(resolvePath, "timeline-snapshot.json"), result.timeline_snapshot || result);
       await checkpoint(workspace, job, "timeline_built");
@@ -350,9 +350,17 @@ async function loadTranscriptionKeyterms(sourcePath, explicitTerms) {
   return [...terms].slice(0, 1000);
 }
 
-async function discoverSource(inbox) {
-  const files = await listFiles(inbox, VIDEO_EXTENSIONS);
-  if (files.length === 0) throw new Error(`No supported video found in ${inbox}.`);
-  if (files.length > 1) throw new Error(`More than one video is in ${inbox}; pass --source explicitly.`);
-  return files[0];
+async function discoverSource(projectRoot, dataRoot) {
+  const videos = join(projectRoot, "Videos");
+  await ensureDir(videos);
+  const folders = new Set([videos, dataRoot, join(dataRoot, "work", "inbox")]);
+  for (const folder of folders) {
+    if (!(await fileExists(folder))) continue;
+    const files = await listFiles(folder, VIDEO_EXTENSIONS);
+    if (files.length > 1) {
+      throw new Error(`More than one video is in ${basename(folder)}. Tell Codex which filename to edit or pass --source with that file.`);
+    }
+    if (files.length === 1) return files[0];
+  }
+  throw new Error('No video found. Drop one video with audio into the "Videos" folder and try again.');
 }

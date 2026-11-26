@@ -93,7 +93,7 @@ The same asset needs an explicit host and container path:
 {
   "asset_id": "source-001",
   "container_path": "/workspace/work/jobs/job-001/input/source.mov",
-  "host_path": "/Users/azizoid/apps/davinchi-edit/work/jobs/job-001/input/source.mov",
+  "host_path": "/Users/editor/Movies/davinchi-data/work/jobs/job-001/input/source.mov",
   "sha256": "..."
 }
 ```

@@ -17,10 +17,10 @@ export function createResolveRequest(plan, identifiers, renderFinal) {
   };
 }
 
-export async function executeResolve(request, bridgeUrl) {
+export async function executeResolve(request, bridgeUrl, dataRoot) {
   let bridgeToken;
   try {
-    bridgeToken = (await readFile(join(process.env.PROJECT_ROOT || process.cwd(), ".work", "resolve-bridge.token"), "utf8")).trim();
+    bridgeToken = (await readFile(join(dataRoot, ".work", "resolve-bridge.token"), "utf8")).trim();
   } catch (error) {
     if (error.code === "ENOENT") {
       throw new Error("Resolve bridge token is missing. Start host/resolve_bridge.py before running bridge mode.");

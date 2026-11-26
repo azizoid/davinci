@@ -1,28 +1,27 @@
 .env
-.work/resolve-bridge.token
+/.work/
 .DS_Store
 node_modules/
 __pycache__/
 *.pyc
 
-# User media and generated project outputs.
-projects/*/raw/
-projects/*/assets/
-projects/*/project.json
-projects/*/resolve/
-projects/*/final.mp4
-projects/*/captions.srt
-projects/*/thumbnails/
-projects/*/shorts/
-projects/*/social/
-projects/*/.work/
-projects/*/edits/
+# Personal data workspace.
+/Videos/*
+!/Videos/README.md
+/local/
+
+# Data in the original layout.
+/projects/*
+!/projects/README.md
 
 # Runtime workspaces and results from the initial layout.
 work/inbox/*
 !work/inbox/README.md
-!work/inbox/*.terms.txt
+work/cache/*
+!work/cache/README.md
 work/music/*
 !work/music/README.md
-work/jobs/*/
-results/*/
+work/jobs/*
+!work/jobs/README.md
+results/*
+!results/README.md

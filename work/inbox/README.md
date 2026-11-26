@@ -1,9 +1,5 @@
-# Inbox
+# Inbox for the original layout
 
-Place one raw source recording here, or drop it into the local control panel. The current executable test is started from the repository root with `docker compose run --rm editor edit`.
+Drop your main recording directly into **Videos** at the top of the project. See the [first-edit guide](../../START-HERE.md).
 
-press **Edit Video**
-
-The workflow copies the source unchanged into `projects/<video-slug>/raw/` and writes the generated project there. Optional instructions may be supplied as a clearly associated sidecar file, but are not required for a standard edit.
-
-Do not place pipeline-generated intermediates or final renders here.
+This folder remains the inbox when the project's root is configured as the data folder for an existing setup. Use one recording with audio, with an optional matching vocabulary file. The editor writes its outputs under the data folder's `projects/` directory.

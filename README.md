@@ -1,17 +1,8 @@
 # Autonomous AI Video Editing
 
-This repository contains the first executable slice of an autonomous talking-head video-editing system orchestrated by Node, Docker, and DaVinci Resolve.
+Drop your recording into **Videos**, then open the project in Codex and say **“Edit this video.”** [Start here for the first edit](START-HERE.md).
 
-The intended user experience is deliberately simple:
-
-1. Open DaVinci Resolve and the local editing control panel.
-2. Drop a raw recording into the panel, or place it in `work/inbox/`.
-3. Press **Edit Video**.
-4. Receive a completed Resolve project and render in `projects/<video-slug>/`.
-
-Transcription, editorial cleanup, take selection, pacing, licensed B-roll research, visual reframing, audio cleanup, captions, timeline construction, quality checks, and rendering are all expected to happen without the user manually operating intermediate tools.
-
-The current E2E slice is CLI-triggered while the control panel is still being built. Its primary output is an editable FCPXML cut timeline for DaVinci Resolve. An optional MP4 preview can be rendered separately; B-roll is not added.
+The editor runs through Docker and produces an editable FCPXML timeline for DaVinci Resolve, with captions and chapters. You can also request an MP4 preview.
 
 ## First E2E Slice
 
@@ -28,9 +19,7 @@ The current implementation performs:
 
 The editorial planner uses a hosted text model. Only transcript text, timestamps, and observations are sent to it; the raw video stays local.
 
-## Run The Test
-
-This is a manual test run of the current CLI slice. The control panel and one-button UI are not implemented yet.
+## Set Up And Run The Editor
 
 ### Prerequisites
 
@@ -41,6 +30,22 @@ This is a manual test run of the current CLI slice. The control panel and one-bu
 - An OpenAI API key with Responses API access for editorial planning
 - One raw video with an audio track
 - Permission to process the recording
+
+### Where Your Files Live
+
+A fresh setup stores your files in **Videos**. Git ignores the recordings and edit files, and Docker excludes the folder from its build context.
+
+```text
+Videos/
+|-- my-video.mp4     # drop your recording directly into Videos
+|-- work/music/       # optional music
+|-- projects/         # copied sources, edit timelines, renders, and job history
+`-- .work/           # optional Resolve bridge state
+```
+
+For a workspace that survives replacing the checkout, give `DAVINCHI_DATA_DIR` an absolute path in `.env`, for example `DAVINCHI_DATA_DIR="/Users/you/Movies/davinchi-data"`. Use the same folder in a fresh checkout. Keep a separate backup of that folder. Ignored files are local only and can still be removed by deleting the checkout or cleaning ignored files.
+
+Existing setups with `HOST_PROJECT_ROOT` keep using that folder unless `DAVINCHI_DATA_DIR` is set. If you already store edits in `local/`, point `DAVINCHI_DATA_DIR` at that folder to continue using it. You can still drop your next recording in **Videos**. If **Videos** is empty, the editor also checks the configured data folder and its original inbox. Previously generated Resolve timelines may still use their original absolute media paths.
 
 ### Configure The Project
 
@@ -72,17 +77,17 @@ Set `LANGUAGE_CODE=eng` when the recording is English, or use the appropriate IS
 
 `WORKSPACE_RIGHTS_ATTESTED=true` means you confirmed that you have permission to process the supplied media. Never commit `.env` or put the API key in source control.
 
-Place exactly one source video in:
+Drop your source video directly into **Videos**:
 
 ```text
-work/inbox/<your-video>.mov
+Videos/<your-video>.mov
 ```
 
 For product names or other terms Scribe may miss, optionally add a sibling `<video-name>.terms.txt` file with one term per line.
 
-To add a music bed, download a track you have permission to use from YouTube Studio's Audio Library and place its audio file in `work/music/`. Leave one track in that folder or pass `--music /workspace/work/music/track.mp3`. The renderer loops it as needed and ducks it under dialogue.
+To add a music bed, place a track you have permission to use in `work/music/` under the data folder. Leave one track there or pass `--music /video-data/work/music/track.mp3`. The renderer loops it as needed and ducks it under dialogue.
 
-The source is copied unchanged into `projects/<video-slug>/raw/` before processing.
+The source is copied unchanged into `projects/<video-slug>/raw/` under the data folder before processing.
 
 ### Run The Free-Compatible Pipeline
 
@@ -102,10 +107,10 @@ To also create an optional MP4 preview, pass `--render-final`. Treat this as a c
 For a specific source:
 
 ```sh
-docker compose run --rm editor edit --source /workspace/work/inbox/your-video.mov
+docker compose run --rm editor edit --source /workspace/Videos/your-video.mov
 ```
 
-The result is written to `projects/<video-slug>/edits/<job-id>/resolve/timeline.fcpxml`. The command prints the job ID and the host path.
+The result is written to `projects/<video-slug>/edits/<job-id>/resolve/timeline.fcpxml` under the data folder. The command prints the job ID and the host path.
 
 If planning stops after saving `plan/editorial-plan.json`, resume that job without retranscribing or calling the planner again:
 
@@ -122,15 +127,15 @@ The native bridge can build the timeline directly in Resolve and apply Voice Iso
 Open Resolve, enable **System > General > External scripting > Local**, and leave Resolve running. Start the bridge:
 
 ```sh
-HOST_PROJECT_ROOT="$PWD" \
+DAVINCHI_DATA_DIR="$PWD/Videos" \
   "/Applications/DaVinci Resolve/DaVinci Resolve.app/Contents/Applications/ResolvePython" \
   host/resolve_bridge.py
 ```
 
-Keep Resolve and the bridge process running, then run:
+Use the same data folder as Docker Compose. If you configured a custom or original workspace in `.env`, substitute its absolute path for `"$PWD/Videos"`. Keep Resolve and the bridge process running, then run:
 
 ```sh
-docker compose run --rm -e RESOLVE_MODE=bridge editor edit --source /workspace/work/inbox/your-video.mov --project your-video
+docker compose run --rm -e RESOLVE_MODE=bridge editor edit --source /workspace/Videos/your-video.mov --project your-video
 ```
 
 Bridge mode creates and saves an editable Resolve project and timeline, then applies native Voice Isolation to audio track 1 at 70%. It does not render an MP4 unless `--render-final` is added. If Voice Isolation is unavailable in the installed edition or version, the timeline is still created and the command reports that the effect was skipped.
@@ -141,7 +146,7 @@ The planner reviews word timestamps and neighboring gaps. Clear cleanup is appli
 
 ### Outputs
 
-For a source named `your-video.mov`, outputs are written under:
+For a source named `your-video.mov`, these paths are relative to your data folder:
 
 ```text
 projects/your-video/
@@ -175,7 +180,7 @@ docker compose run --rm \
   -e TRANSCRIBER=mock \
   -e EDITOR_PROVIDER=heuristic \
   editor edit \
-  --source /workspace/work/inbox/your-video.mov \
+  --source /workspace/Videos/your-video.mov \
   --dry-run \
   --mock-transcript /workspace/tests/fixtures/mock-transcript.json
 ```
@@ -186,10 +191,10 @@ The dry run does not create a Resolve project or render a video.
 
 - `ELEVENLABS_API_KEY is required`: check `.env` and rerun Compose from the repository root.
 - `OPENAI_API_KEY is required`: add the editorial-model key to `.env`; the normal run cannot apply content-selection rules without it.
-- `No supported video found`: place one `.mp4`, `.mov`, `.m4v`, `.mkv`, or `.avi` file in `work/inbox/`.
-- `More than one video`: use `--source` with the container path `/workspace/work/inbox/<file>`.
+- `No video found`: drop an `.mp4`, `.mov`, `.m4v`, `.mkv`, or `.avi` file into **Videos**.
+- `More than one video`: tell Codex the filename or use `--source` with the container path `/workspace/Videos/<file>`.
 - `Could not connect to DaVinci Resolve`: this only applies to `RESOLVE_MODE=bridge`; use the default `fcpxml` mode with regular Resolve.
-- `FCPXML import cannot find media`: confirm the project was run with the repository at `/Users/azizoid/apps/davinchi-edit`, or set `HOST_PROJECT_ROOT` to the repository's absolute macOS path before running Docker.
+- `FCPXML import cannot find media`: check that Compose and Resolve can access the configured data folder. A timeline generated before moving files may need its media relinked in Resolve.
 - The default path uses a Free-compatible FCPXML handoff. The direct native Resolve bridge is optional and remains a separate integration path.
 
 ## Directories
@@ -197,8 +202,7 @@ The dry run does not create a Resolve project or render a video.
 - `specs/`: product requirements, editorial policy, workflow, architecture decisions, and unresolved questions.
 - `src/`: containerized intake, probing, transcription, observation, planning, and Resolve bridge client code.
 - `host/`: native macOS Resolve scripting bridge.
-- `projects/`: per-video source copies, deliverables, and private working artifacts.
-- `work/inbox/`: drop location for source recordings and optional sidecar instructions.
+- `Videos/`: drop folder and default location for recordings, assets, job history, and deliverables.
 - `tests/`: planner and artifact tests.
 
 Start with [`specs/README.md`](specs/README.md).

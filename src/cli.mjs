@@ -8,11 +8,12 @@ const PROJECT_ROOT = process.env.PROJECT_ROOT || resolve(fileURLToPath(new URL("
 
 async function main() {
   await loadDotEnv(join(PROJECT_ROOT, ".env"));
+  const dataRoot = resolve(PROJECT_ROOT, process.env.DAVINCHI_DATA_DIR || process.env.HOST_PROJECT_ROOT || "Videos");
   const [command, ...args] = process.argv.slice(2);
   if (command === "help" || !command) return printHelp();
   const commands = { edit: runEdit, replan: runReplan, resume: runResume };
   if (!Object.hasOwn(commands, command)) throw new Error(`Unknown command '${command}'.`);
-  const result = await commands[command](PROJECT_ROOT, parseArgs(args));
+  const result = await commands[command](dataRoot, parseArgs(args), PROJECT_ROOT);
   console.log(`[${result.job_id}] delivery status: ${result.status.replaceAll("_", " ")}`);
   console.log(`[${result.job_id}] Resolve timeline handoff: ${result.fcpxml_path}`);
   if (result.project_export_path) console.log(`[${result.job_id}] Resolve project export: ${result.project_export_path}`);
@@ -41,7 +42,7 @@ function parseArgs(args) {
 }
 
 function printHelp() {
-  console.log(`Usage:\n  node src/cli.mjs edit [--source /workspace/work/inbox/video.mov] [--keyterms "Codex,Claude"] [--music /workspace/work/music/track.mp3] [--render-final] [--dry-run]\n  node src/cli.mjs replan --project <slug> --job <job-id>\n  node src/cli.mjs resume --project <slug> --job <job-id>\n\nThe default profile prepares an editable FCPXML cut timeline for DaVinci Resolve. --render-final optionally creates a separate MP4 preview. replan reuses cached transcription and never renders. resume uses the saved plan and delivery settings.`);
+  console.log(`Usage:\n  node src/cli.mjs edit [--source <file>] [--keyterms "Codex,Claude"] [--music <file>] [--render-final] [--dry-run]\n  node src/cli.mjs replan --project <slug> --job <job-id>\n  node src/cli.mjs resume --project <slug> --job <job-id>\n\nDrop a recording into Videos and run edit. Data stays in Videos by default or in DAVINCHI_DATA_DIR if configured. The default edit prepares an editable FCPXML cut timeline. --render-final optionally creates an MP4 preview. replan reuses cached transcription and never renders. resume uses the saved plan and delivery settings.`);
 }
 
 main().catch((error) => {

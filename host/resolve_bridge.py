@@ -14,7 +14,9 @@ from pathlib import Path
 import DaVinciResolveScript as dvr_script
 
 
-HOST_PROJECT_ROOT = Path(os.environ.get("HOST_PROJECT_ROOT", Path.cwd())).resolve()
+HOST_PROJECT_ROOT = Path(
+    os.environ.get("DAVINCHI_DATA_DIR") or os.environ.get("HOST_PROJECT_ROOT") or Path.cwd() / "Videos"
+).resolve()
 PORT = int(os.environ.get("RESOLVE_BRIDGE_PORT", "8787"))
 TOKEN_PATH = HOST_PROJECT_ROOT / ".work" / "resolve-bridge.token"
 

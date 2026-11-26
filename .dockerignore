@@ -1,9 +1,10 @@
 .git
 .env
 .DS_Store
-projects/*/raw
-projects/*/assets
-projects/*/.work
-work/jobs
+/.work
+Videos
+local
+projects
+work
 results
 node_modules
