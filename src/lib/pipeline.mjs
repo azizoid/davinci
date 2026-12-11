@@ -1,17 +1,18 @@
 import { copyFile, mkdir, readFile, rmdir, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
+import { alignedAudioFilter, ANALYSIS_SAMPLE_RATE, AUDIO_ANALYSIS_MANIFEST, createAudioAnalysisManifest, proveLegacyAudioMapping } from "./audio-alignment.mjs";
 import { writeAudioCutReviews } from "./audio-review.mjs";
 import { trackDeliveryChecks, verifyEditPlan, verifyFcpXml, verifyProjectExport, verifyRender, verifyResolveSnapshot } from "./delivery-checks.mjs";
 import { createEditorialPlan } from "./editor.mjs";
-import { analysisAudioMatches } from "./dialogue-track.mjs";
 import { prepareEditMedia } from "./edit-media.mjs";
 import { createFcpXml } from "./fcpxml.mjs";
-import { buildEditPlan, buildObservations, buildSrt, sourceFrameCount, upgradeEditPlan } from "./plan.mjs";
-import { extractAnalysisAudio, probeMedia, probeVideoTiming, selectDialogueTrack } from "./probe.mjs";
+import { buildEditPlan, buildObservations, buildSrt, upgradeEditPlan } from "./plan.mjs";
+import { extractAnalysisAudio, probeAudioAlignment, probeMedia, probeVideoTiming, selectDialogueTrack } from "./probe.mjs";
 import { discoverMusicTrack, renderFinalMedia } from "./render.mjs";
 import { createResolveRequest, executeResolve } from "./resolve-client.mjs";
-import { ensureDir, fileExists, listFiles, parseRational, sha256, slugify, writeJson } from "./runtime.mjs";
+import { ensureDir, fileExists, listFiles, sha256, slugify, writeJson } from "./runtime.mjs";
 import { normalizeTranscript, transcribeAudio } from "./transcribe.mjs";
 import { jobIdentifiers, jobWorkspace, publishJob, readJob, storeSource, verifyJobEditMedia, verifyJobSource } from "./workspace.mjs";
 
@@ -86,23 +87,50 @@ async function runJob(workspace, initialJob, execute) {
   }
 }
 
-async function loadAnalysis(workspace) {
-  const path = workspace.analysisPath;
-  const normalizedPath = join(path, "transcript.normalized.json");
-  const transcript = (await fileExists(normalizedPath))
-    ? await readJson(normalizedPath)
-    : normalizeTranscript(await readJson(join(path, "transcript.raw.json")));
-  const probe = await readJson(join(path, "media-probe.json"));
-  const observationsPath = join(path, "observations.json");
-  const observations = (await fileExists(observationsPath))
-    ? await readJson(observationsPath)
-    : buildObservations(transcript, probe);
-  const sourceTimingPath = join(path, "source-video-timing.json");
-  const sourceTiming = (await fileExists(sourceTimingPath)) ? await readJson(sourceTimingPath) : null;
-  return { transcript, probe, observations, sourceTiming };
+async function describeAnalysisMedia(workspace, job, { probe, sourceTiming }) {
+  const editMedia = job.edit_media;
+  const editPath = join(workspace.projectPath, editMedia.path);
+  const alignment = await probeAudioAlignment(editPath, probe.video.stream_index, probe.audio.stream_index);
+  const duration = alignment.picture_duration_s;
+  return {
+    source: job.source, editMedia, editPath, alignment, sourceTiming,
+    probe: {
+      ...probe,
+      format: { ...probe.format, duration_s: duration },
+      video: { ...probe.video, duration_s: duration },
+    },
+  };
 }
 
-async function saveAnalysis(workspace, job, { transcript, probe, observations, sourceTiming }) {
+function analysisFromRaw(raw, { probe, alignment, sourceTiming }, manifest) {
+  const duration = Math.min(sourceTiming.duration_s, alignment.picture_duration_s);
+  const transcript = normalizeTranscript(raw, { origin: manifest.raw_transcript_origin_s, duration });
+  return { transcript, probe, alignment, manifest, sourceTiming, observations: buildObservations(transcript, probe) };
+}
+
+async function makeAnalysisManifest(workspace, media, transform, origin) {
+  return {
+    ...await createAudioAnalysisManifest(join(workspace.analysisPath, "audio.wav"), {
+      ...media, transform, rawTranscriptOrigin: origin,
+    }),
+    raw_transcript_sha256: await sha256(join(workspace.analysisPath, "transcript.raw.json")),
+  };
+}
+
+async function loadAnalysis(workspace, media, manifest) {
+  const path = workspace.analysisPath;
+  manifest ??= await readJson(join(path, AUDIO_ANALYSIS_MANIFEST));
+  const transform = alignedAudioFilter(media.alignment, ANALYSIS_SAMPLE_RATE);
+  const origin = manifest.raw_transcript_origin_s;
+  const roundedOffset = (transform.applied_pad_samples - transform.applied_trim_samples) / ANALYSIS_SAMPLE_RATE;
+  if (origin !== 0 && origin !== roundedOffset) throw new Error("Saved transcript origin does not match the audio alignment.");
+  if (!isDeepStrictEqual(manifest, await makeAnalysisManifest(workspace, media, transform, origin))) {
+    throw new Error("Saved audio analysis manifest or WAV does not match the verified media.");
+  }
+  return analysisFromRaw(await readJson(join(path, "transcript.raw.json")), media, manifest);
+}
+
+async function saveAnalysis(workspace, job, { transcript, probe, observations, sourceTiming, manifest }) {
   const probePath = join(workspace.analysisPath, "media-probe.json");
   const timingPath = join(workspace.analysisPath, "source-video-timing.json");
   await writeJson(probePath, probe);
@@ -112,6 +140,48 @@ async function saveAnalysis(workspace, job, { transcript, probe, observations, s
   await writeJson(join(workspace.analysisPath, "transcript.normalized.json"), transcript);
   await writeJson(join(workspace.analysisPath, "word-timeline.json"), buildWordTimeline(transcript));
   await writeJson(join(workspace.analysisPath, "observations.json"), observations);
+  await writeJson(join(workspace.analysisPath, AUDIO_ANALYSIS_MANIFEST), manifest);
+}
+
+async function createAnalysis(workspace, media, options, originalPath) {
+  await ensureDir(workspace.analysisPath);
+  const audioPath = join(workspace.analysisPath, "audio.wav");
+  const transform = await extractAnalysisAudio(media.editPath, audioPath, media.alignment.audio_stream_index, media.alignment);
+  const keyterms = await loadTranscriptionKeyterms(originalPath, options.keyterms);
+  const raw = await transcribeAudio(audioPath, { provider: options.transcriber, mockPath: options.mockTranscript, keyterms });
+  await writeJson(join(workspace.analysisPath, "transcript.raw.json"), raw);
+  return analysisFromRaw(raw, media, await makeAnalysisManifest(workspace, media, transform, 0));
+}
+
+async function reuseAnalysis(previous, previousJob, workspace, job, media) {
+  await ensureDir(workspace.analysisPath);
+  const previousManifest = join(previous.analysisPath, AUDIO_ANALYSIS_MANIFEST);
+  if (await fileExists(previousManifest)) {
+    for (const name of ["transcript.raw.json", "audio.wav"]) {
+      await copyFile(join(previous.analysisPath, name), join(workspace.analysisPath, name));
+    }
+    return loadAnalysis(workspace, media, await readJson(previousManifest));
+  }
+
+  const legacyMedia = previousJob.edit_media;
+  if (legacyMedia && (legacyMedia.path !== media.editMedia.path || legacyMedia.sha256 !== media.editMedia.sha256)) {
+    throw new Error("The editing media used for the previous analysis could not be verified.");
+  }
+  const sourcePath = legacyMedia ? media.editPath : join(workspace.projectPath, job.source.path);
+  const origin = await proveLegacyAudioMapping({
+    sourcePath, editPath: media.editPath, alignment: media.alignment,
+    legacyWavPath: join(previous.analysisPath, "audio.wav"),
+    sourceAudioIndex: (legacyMedia ? media.alignment.audio_stream_index : job.settings.dialogue_track?.stream_index)
+      ?? media.alignment.audio_stream_index,
+    legacyAudioIndex: legacyMedia?.audio_stream_index ?? previousJob.settings?.dialogue_track?.stream_index,
+  });
+  if (origin === null) throw new Error("Could not verify a constant time shift from the saved analysis WAV to the selected dialogue.");
+  const transform = await extractAnalysisAudio(
+    media.editPath, join(workspace.analysisPath, "audio.wav"), media.alignment.audio_stream_index, media.alignment,
+  );
+  const rawPath = join(workspace.analysisPath, "transcript.raw.json");
+  await copyFile(join(previous.analysisPath, "transcript.raw.json"), rawPath);
+  return analysisFromRaw(await readJson(rawPath), media, await makeAnalysisManifest(workspace, media, transform, origin));
 }
 
 async function inspectSourceVideo(workspace, source, sourceProbe) {
@@ -133,15 +203,7 @@ async function prepareJobMedia(workspace, job, { pinned, requestedOrdinal } = {}
   return {
     probe: { ...probe, video: { ...probe.video, presentation_duration_s: sourceTiming.duration_s } },
     sourceTiming,
-    sourceProbe,
   };
-}
-
-async function transcribeForJob(workspace, sourcePath, audioPath, options) {
-  const keyterms = await loadTranscriptionKeyterms(sourcePath, options.keyterms);
-  const rawTranscript = await transcribeAudio(audioPath, { provider: options.transcriber, mockPath: options.mockTranscript, keyterms });
-  await writeJson(join(workspace.analysisPath, "transcript.raw.json"), rawTranscript);
-  return normalizeTranscript(rawTranscript);
 }
 
 function validateMode(mode) {
@@ -161,16 +223,12 @@ export async function runEdit(root, options, projectRoot = root) {
   return runJob(workspace, job, async () => {
     await checkpoint(workspace, job, "ingested");
     console.log(`[${job.job_id}] editing ${sourceRef.path}`);
-    const { probe, sourceTiming } = await prepareJobMedia(workspace, job, { requestedOrdinal: options.audioTrack });
     if (settings.render_final && !settings.dry_run && mode === "fcpxml") {
       settings.music_path = await discoverMusicTrack(root, options.music);
     }
-    const projectSource = join(workspace.projectPath, job.edit_media.path);
-    const audioPath = join(workspace.analysisPath, "audio.wav");
-    await ensureDir(workspace.analysisPath);
-    await extractAnalysisAudio(projectSource, audioPath, job.edit_media.audio_stream_index);
-    const transcript = await transcribeForJob(workspace, source, audioPath, options);
-    const analysis = { transcript, probe, observations: buildObservations(transcript, probe), sourceTiming };
+    const prepared = await prepareJobMedia(workspace, job, { requestedOrdinal: options.audioTrack });
+    const media = await describeAnalysisMedia(workspace, job, prepared);
+    const analysis = await createAnalysis(workspace, media, options, source);
     await saveAnalysis(workspace, job, analysis);
     await checkpoint(workspace, job, "analyzed");
     const provider = settings.dry_run && !process.env.OPENAI_API_KEY ? "heuristic" : undefined;
@@ -192,28 +250,19 @@ export async function runReplan(root, options) {
     const pinned = previousTrack && previousJob.edit_media
       ? await verifyJobEditMedia(previous, source, previousJob.edit_media).catch(() => null)
       : null;
-    const { probe, sourceTiming, sourceProbe } = await prepareJobMedia(workspace, job, { pinned });
-    await ensureDir(workspace.analysisPath);
-    const savedAudio = join(previous.analysisPath, "audio.wav");
-    const audioPath = join(workspace.analysisPath, "audio.wav");
-    const needsProof = !previousTrack && sourceProbe.audio_streams.length > 1;
-    const hasSavedAudio = await fileExists(savedAudio);
-    const editPath = join(workspace.projectPath, job.edit_media.path);
-    if (needsProof || !hasSavedAudio) await extractAnalysisAudio(editPath, audioPath, job.edit_media.audio_stream_index);
-    else await copyFile(savedAudio, audioPath);
-
-    let transcript;
-    if (needsProof && (!hasSavedAudio || !(await analysisAudioMatches(savedAudio, audioPath)))) {
-      console.log(`[${job.job_id}] saved transcription could not be matched to the selected dialogue track; transcribing the current WAV`);
-      const originalPath = source.original_path || join(workspace.projectPath, source.path);
-      transcript = await transcribeForJob(workspace, originalPath, audioPath, options);
-    } else {
-      ({ transcript } = await loadAnalysis(previous));
-      const savedRaw = join(previous.analysisPath, "transcript.raw.json");
-      if (await fileExists(savedRaw)) await copyFile(savedRaw, join(workspace.analysisPath, "transcript.raw.json"));
+    const prepared = await prepareJobMedia(workspace, job, { pinned });
+    const media = await describeAnalysisMedia(workspace, job, prepared);
+    let analysis;
+    try {
+      analysis = await reuseAnalysis(previous, previousJob, workspace, job, media);
+    } catch (reuseError) {
+      console.warn(`[${job.job_id}] saved analysis could not be verified, transcribing again: ${reuseError.message}`);
+      try {
+        analysis = await createAnalysis(workspace, media, options, source.original_path ?? media.editPath);
+      } catch (error) {
+        throw new Error(`Could not verify saved analysis and fresh transcription failed: ${error.message}`, { cause: error });
+      }
     }
-
-    const analysis = { transcript, probe, observations: buildObservations(transcript, probe), sourceTiming };
     await saveAnalysis(workspace, job, analysis);
     await checkpoint(workspace, job, "analyzed");
     const editorialPlan = await planEditorial(workspace, job, analysis);
@@ -226,7 +275,7 @@ export async function runResume(root, options) {
   if (!(await fileExists(workspace.manifestPath))) throw new Error(`No saved job ${workspace.jobId} in project ${workspace.projectSlug}.`);
   return runJob(workspace, null, async (job) => {
     job.source = await verifyJobSource(workspace, job.source);
-    if (job.edit_media) await verifyJobEditMedia(workspace, job.source, job.edit_media);
+    const pinned = job.edit_media ? await verifyJobEditMedia(workspace, job.source, job.edit_media) : null;
     job.settings ??= { resolve_mode: "fcpxml", render_final: false, dry_run: false };
     if (job.delivery) {
       if (job.state !== "delivered" && job.state !== "dry_run_complete") await finish(workspace, job);
@@ -244,29 +293,12 @@ export async function runResume(root, options) {
         throw new Error("Could not verify the saved editing probe or source picture timing. Use replan to rebuild the edit.");
       }
     }
-    const analysis = await loadAnalysis(workspace);
-    if (job.edit_media) {
-      if (job.settings.dialogue_track?.stream_index !== job.edit_media.source_audio_stream_index
-        || analysis.probe.audio.stream_index !== job.edit_media.audio_stream_index) {
-        throw new Error("Could not verify the saved dialogue track. Use replan to check its transcription against the selected track.");
-      }
-      if (analysis.sourceTiming?.source_sha256 !== job.source.sha256) {
-        throw new Error("Could not verify the saved source picture timing. Use replan to rebuild the edit.");
-      }
-    } else {
-      const { sourceTiming, sourceProbe } = await inspectSourceVideo(workspace, job.source);
-      if (!job.settings.dialogue_track && sourceProbe.audio_streams.length > 1) {
-        throw new Error("Could not verify this unfinished legacy edit's dialogue track. Use replan to check its saved transcription.");
-      }
-      if (sourceTiming.cadence !== "cfr" || sourceFrameCount(analysis.probe) !== sourceTiming.frame_count
-        || analysis.probe.video.fps !== parseRational(sourceTiming.target_rate)) {
-        throw new Error("Could not verify this unfinished legacy edit against the original picture. Use replan to rebuild the edit.");
-      }
-      analysis.sourceTiming = sourceTiming;
-      analysis.probe.audio = sourceProbe.audio;
-      analysis.probe.video.stream_index = sourceProbe.video.stream_index;
+    if (!pinned || !(await fileExists(join(workspace.analysisPath, AUDIO_ANALYSIS_MANIFEST)))) {
+      throw new Error(`Job ${job.job_id} has historical analysis without a verified picture clock. Use replan to create a revision with verified alignment.`);
     }
-    return deliver(root, workspace, job, analysis, await readJson(editorialPath), options.resolve);
+    const prepared = await prepareJobMedia(workspace, job, { pinned });
+    const media = await describeAnalysisMedia(workspace, job, prepared);
+    return deliver(root, workspace, job, await loadAnalysis(workspace, media), await readJson(editorialPath), options.resolve);
   });
 }
 
@@ -278,7 +310,7 @@ async function planEditorial(workspace, job, { transcript, observations, probe }
   return editorialPlan;
 }
 
-async function deliver(root, workspace, job, { transcript, observations, probe, sourceTiming }, editorialPlan, bridgeOverride) {
+async function deliver(root, workspace, job, { transcript, observations, probe, sourceTiming, alignment }, editorialPlan, bridgeOverride) {
   const { outputPath, planPath, analysisPath, resolvePath } = workspace;
   const settings = job.settings;
   const mode = validateMode(settings.resolve_mode);
@@ -364,6 +396,7 @@ async function deliver(root, workspace, job, { transcript, observations, probe, 
         outputPath: renderPath,
         plan: editPlan,
         probe,
+        alignment,
         projectAssetsPath: join(outputPath, "assets"),
         musicPath: settings.music_path,
       });

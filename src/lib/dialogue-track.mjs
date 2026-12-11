@@ -30,25 +30,3 @@ export async function remuxSelectedDialogue(input, output, sourceProbe, dialogue
     return false;
   }
 }
-
-export async function analysisAudioMatches(savedPath, freshPath) {
-  async function decodedHash(path) {
-    const { stdout: metadata } = await run("ffprobe", [
-      "-v", "error", "-show_entries", "stream=codec_name,channels,sample_rate", "-of", "json", path,
-    ]);
-    const streams = JSON.parse(metadata).streams;
-    if (streams.length !== 1 || streams[0].codec_name !== "pcm_s16le"
-      || streams[0].channels !== 1 || Number(streams[0].sample_rate) !== 16000) return null;
-    const { stdout } = await run("ffmpeg", [
-      "-v", "error", "-xerror", "-i", path, "-map", "0:a:0", "-c:a", "pcm_s16le", "-f", "streamhash", "-",
-    ]);
-    return stdout.trim();
-  }
-
-  try {
-    const [saved, fresh] = await Promise.all([decodedHash(savedPath), decodedHash(freshPath)]);
-    return Boolean(saved) && saved === fresh;
-  } catch {
-    return false;
-  }
-}

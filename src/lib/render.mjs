@@ -1,6 +1,8 @@
 import { readdir, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 
+import { alignedAudioFilter } from "./audio-alignment.mjs";
+import { probeAudioAlignment } from "./probe.mjs";
 import { ensureDir, fileExists, parseRational, run } from "./runtime.mjs";
 
 const MUSIC_EXTENSIONS = new Set([".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"]);
@@ -25,19 +27,21 @@ export async function discoverMusicTrack(workspacePath, explicitPath) {
   return tracks[0] || null;
 }
 
-export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, projectAssetsPath, musicPath }) {
+export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, projectAssetsPath, musicPath, alignment }) {
   const segments = plan.segments;
   if (!segments.length) throw new Error("Cannot render a timeline without kept segments.");
 
+  alignment ??= await probeAudioAlignment(sourcePath, probe.video.stream_index, probe.audio.stream_index);
   await ensureDir(projectAssetsPath);
-  const argumentsList = ["-y", "-i", sourcePath];
+  const argumentsList = ["-y", "-copyts", "-i", sourcePath];
   if (musicPath) argumentsList.push("-stream_loop", "-1", "-i", musicPath);
 
   const filterParts = [];
   const framesPerSecond = parseRational(plan.source_timebase);
   const chapterFiles = await writeChapterTitleFiles(plan.chapters || [], projectAssetsPath);
+  const dialogue = alignedAudioFilter(alignment, alignment.audio_sample_rate);
   filterParts.push(
-    `[0:${probe.audio.stream_index}]highpass=f=75,lowpass=f=15000,afftdn=nr=8:nf=-48:tn=1,` +
+    `[0:${alignment.audio_stream_index}]${dialogue.filter},highpass=f=75,lowpass=f=15000,afftdn=nr=8:nf=-48:tn=1,` +
     `acompressor=threshold=0.09:ratio=2.2:attack=20:release=220:makeup=1.2,` +
     `asplit=${segments.length}${segments.map((_, index) => `[clean${index}]`).join("")}`,
   );
@@ -68,7 +72,7 @@ export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, pr
       );
     }
     videoFilters.push("format=yuv420p");
-    filterParts.push(`[0:${probe.video.stream_index}]${videoFilters.join(",")}[v${index}]`);
+    filterParts.push(`[0:${alignment.video_stream_index}]${videoFilters.join(",")}[v${index}]`);
 
     filterParts.push(
       `[clean${index}]atrim=start=${startSeconds}:end=${endSeconds},asetpts=PTS-STARTPTS,` +
@@ -86,10 +90,10 @@ export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, pr
       `[1:a:0]aresample=48000,volume=0.12,afade=t=in:st=0:d=1[music]`,
       `[speech]asplit=2[sidechain][dialogue]`,
       `[music][sidechain]sidechaincompress=threshold=0.025:ratio=8:attack=25:release=500[ducked]`,
-      `[dialogue][ducked]amix=inputs=2:duration=first:dropout_transition=2,alimiter=limit=0.95[aout]`,
+      `[dialogue][ducked]amix=inputs=2:duration=first:dropout_transition=2,alimiter=limit=0.95:latency=1[aout]`,
     );
   } else {
-    filterParts.push("[speech]alimiter=limit=0.95[aout]");
+    filterParts.push("[speech]alimiter=limit=0.95:latency=1[aout]");
   }
 
   argumentsList.push(

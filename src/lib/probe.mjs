@@ -2,7 +2,10 @@ import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createInterface } from "node:readline";
 
+import { alignedAudioFilter, ANALYSIS_SAMPLE_RATE } from "./audio-alignment.mjs";
 import { run, parseRational } from "./runtime.mjs";
+
+export { probeAudioAlignment } from "./audio-alignment.mjs";
 
 const STANDARD_RATES = ["24000/1001", "24/1", "25/1", "30000/1001", "30/1", "50/1", "60000/1001", "60/1", "120/1"];
 
@@ -247,19 +250,29 @@ export function selectDialogueTrack(audioStreams, requestedOrdinal) {
   return { ...requested, reason: "explicit" };
 }
 
-export async function extractAnalysisAudio(sourcePath, outputPath, streamIndex) {
+export async function extractAnalysisAudio(sourcePath, outputPath, audioIndex, alignment) {
+  if (!Number.isInteger(audioIndex) || audioIndex < 0 || (alignment && alignment.audio_stream_index !== audioIndex)) {
+    throw new Error(`Invalid analysis audio stream ${audioIndex} for ${sourcePath}.`);
+  }
+  const transform = alignment && alignedAudioFilter(alignment, ANALYSIS_SAMPLE_RATE);
   await run("ffmpeg", [
     "-y",
+    ...(alignment ? ["-copyts"] : []),
     "-i",
     sourcePath,
-    "-map",
-    `0:${streamIndex}`,
+    "-map", `0:${audioIndex}`,
+    "-vn",
+    ...(transform ? ["-af", transform.filter] : []),
     "-ac",
     "1",
     "-ar",
-    "16000",
+    String(ANALYSIS_SAMPLE_RATE),
     "-c:a",
     "pcm_s16le",
     outputPath,
   ]);
+  if (transform) {
+    const { filter, ...samples } = transform;
+    return { ...samples, sample_rate: ANALYSIS_SAMPLE_RATE, analysis_origin_s: 0 };
+  }
 }

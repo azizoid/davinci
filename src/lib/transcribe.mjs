@@ -58,7 +58,13 @@ export async function transcribeAudio(audioPath, options = {}) {
   return JSON.parse(body);
 }
 
-export function normalizeTranscript(raw) {
+export function normalizeTranscript(raw, { origin = 0, duration = Infinity } = {}) {
+  const toSourceInterval = (entry) => ({
+    ...entry,
+    start_s: Math.min(duration, Math.max(0, entry.start_s + origin)),
+    end_s: Math.min(duration, Math.max(0, entry.end_s + origin)),
+  });
+  const withinPicture = (entry) => entry.end_s > entry.start_s;
   const rawEntries = (raw.words || [])
     .filter((word) => ["word", "spacing", "audio_event"].includes(word.type))
     .filter((word) => Number.isFinite(Number(word.start)) && Number.isFinite(Number(word.end)))
@@ -86,7 +92,9 @@ export function normalizeTranscript(raw) {
         ? Math.exp(Number(word.logprob))
         : null,
       speaker_id: word.speaker_id || null,
-    }));
+    }))
+    .map(toSourceInterval)
+    .filter(withinPicture);
 
   return {
     schema_version: "1.0",
@@ -96,8 +104,8 @@ export function normalizeTranscript(raw) {
     language_probability: Number.isFinite(Number(raw.language_probability))
       ? Number(raw.language_probability)
       : null,
-    text: raw.text || words.map((word) => word.text).join(" "),
+    text: (origin === 0 ? raw.text : null) || words.map((word) => word.text).join(" "),
     words,
-    timing_markers: rawEntries.filter((entry) => entry.type !== "word"),
+    timing_markers: rawEntries.filter((entry) => entry.type !== "word").map(toSourceInterval).filter(withinPicture),
   };
 }
