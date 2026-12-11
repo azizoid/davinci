@@ -2,7 +2,7 @@
 
 Drop your recording into **Videos**, then open the project in Codex and say **“Edit this video.”** [Start here for the first edit](START-HERE.md).
 
-The editor runs through Docker and produces an editable FCPXML timeline for DaVinci Resolve, with chapters. Add `--captions` for a separate SRT file or `--render-final` for an MP4 preview.
+The editor runs through Docker and exports the same editable timeline to Final Cut Pro and DaVinci Resolve, including cuts, punch-ins, and chapter markers. Add `--captions` for a separate SRT file or `--render-final` for an MP4 preview.
 
 ## First E2E Slice
 
@@ -23,8 +23,7 @@ The editorial planner uses a hosted text model. Only transcript text, timestamps
 
 ### Prerequisites
 
-- macOS with DaVinci Resolve installed
-- Regular DaVinci Resolve with FCPXML timeline import
+- Final Cut Pro for Mac with FCPXML 1.10 support, or DaVinci Resolve, to open the timeline
 - Docker Desktop running
 - An ElevenLabs API key with Speech to Text access
 - An OpenAI API key with Responses API access for editorial planning
@@ -89,9 +88,9 @@ To add a music bed, place a track you have permission to use in `work/music/` un
 
 The source is copied unchanged into `projects/<video-slug>/raw/` under the data folder before processing.
 
-### Run The Free-Compatible Pipeline
+### Export an editable timeline
 
-The default `RESOLVE_MODE=fcpxml` does not require external scripting, Resolve Studio, or a host bridge. It creates an editable cut timeline that regular Resolve can import. It does not render an MP4 by default.
+The default `RESOLVE_MODE=fcpxml` prepares both timeline exports in one run. You can run the export with both editing apps closed.
 
 From the repository root:
 
@@ -100,7 +99,10 @@ docker compose build
 docker compose run --rm editor edit
 ```
 
-The command prints the exact FCPXML path. Open Resolve and import that file with **File > Import Timeline > FCPXML**. Resolve will create the edited timeline from the generated source ranges. You can then inspect, add finishing effects, and render it in Resolve.
+The command prints the host paths for both editors.
+
+- **Final Cut Pro** — choose **File > Import > XML**, select the **timeline.fcpxmld** bundle, then choose a destination library if prompted. Open the imported project in its event to continue editing. [Apple’s XML import guide](https://support.apple.com/guide/final-cut-pro/verdbd66ae/mac)
+- **DaVinci Resolve** — choose **File > Import Timeline > FCPXML** and select **resolve/timeline.fcpxml**.
 
 To also create an optional MP4 preview, pass `--render-final`. Treat this as a convenience preview; the FCPXML timeline is the editable deliverable.
 
@@ -116,9 +118,9 @@ For recordings with multiple audio tracks, the editor uses the first track marke
 docker compose run --rm editor edit --source /workspace/Videos/your-video.mov --audio-track 1
 ```
 
-The analysis WAV uses the selected dialogue track. The editable timeline and preview use its full-quality copy in `projects/<video-slug>/media/<job-id>/edit.mov`. Keep that file with the project so Resolve can reopen the timeline. Run a fresh `edit` to change the track.
+The analysis WAV uses the selected dialogue track. For multitrack recordings, the editable timeline and preview use its full-quality copy in `projects/<video-slug>/media/<job-id>/edit.mov`. Run a fresh `edit` to change the track.
 
-The result is written to `projects/<video-slug>/edits/<job-id>/resolve/timeline.fcpxml` under the data folder. The command prints the job ID and the host path.
+Both exports link to media in the project’s `raw/` or `media/` folder. Keep the referenced files accessible to the editing app. Final Cut Pro must support the linked media’s container and codecs. [Supported media formats](https://support.apple.com/guide/final-cut-pro/ver2833f855/mac)
 
 If planning stops after saving `plan/editorial-plan.json`, resume that job without retranscribing or calling the planner again:
 
@@ -169,6 +171,7 @@ projects/your-video/
 |   |-- chapters.json
 |   |-- delivery.json                 # output inventory and status
 |   |-- assets/chapter-*.txt
+|   |-- final-cut-pro/timeline.fcpxmld
 |   `-- resolve/timeline.fcpxml
 `-- .work/<job-id>/
     |-- analysis/editorial-view.md
@@ -181,7 +184,7 @@ The `.work/` directory contains private analysis, plans, and Resolve execution a
 
 For variable-frame-rate recordings, the editor makes a constant-frame-rate ProRes MOV and uses it for the timeline, captions, and preview. It uses the recording's nominal rate when it matches a standard edit rate, otherwise it uses 30 fps. The ProRes copy can take substantially more space than the original. Keep `media/<job-id>/edit.mov` alongside the original for as long as any published timeline references it. Constant-frame-rate recordings with a single audio track can be edited directly from the original.
 
-**Handoff ready** means the FCPXML file's source reference and clip timing passed checks against the saved edit plan. Import it in Resolve to inspect the timeline. Bridge mode verifies the observed audio and video cuts before publishing. Preview and Resolve render checks confirm audio and video streams and compare duration with the plan. Review playback in Resolve or a player for editorial and visual quality.
+**Handoff ready** means the FCPXML source reference and clip timing passed checks against the saved edit plan. For new deliveries the editor also checks that the Final Cut Pro bundle contains the same timeline. Import the timeline in your editing app to review playback. Bridge mode verifies the observed audio and video cuts before publishing. Preview and Resolve render checks confirm audio and video streams and compare duration with the plan.
 
 ### Dry Run
 
@@ -207,7 +210,7 @@ The dry run does not create a Resolve project or render a video.
 - `No video found`: drop an `.mp4`, `.mov`, `.m4v`, `.mkv`, or `.avi` file into **Videos**.
 - `More than one video`: tell Codex the filename or use `--source` with the container path `/workspace/Videos/<file>`.
 - `Could not connect to DaVinci Resolve`: this only applies to `RESOLVE_MODE=bridge`; use the default `fcpxml` mode with regular Resolve.
-- `FCPXML import cannot find media`: check that Compose and Resolve can access the configured data folder. A timeline generated before moving files may need its media relinked in Resolve.
+- `FCPXML import cannot find media`: check that Compose and your editing app can access the configured data folder. If you moved it after exporting, relink the media in the app.
 - The default path uses a Free-compatible FCPXML handoff. The direct native Resolve bridge is optional and remains a separate integration path.
 
 ## Directories

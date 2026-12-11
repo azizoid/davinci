@@ -143,6 +143,27 @@ test("renders the same frequency sent for transcription", { skip: !mediaAvailabl
   assert.deepEqual(original.audio_streams.map(({ stream_index }) => stream_index), [1, 3]);
 });
 
+test("the CLI delivers matching Final Cut Pro and Resolve timelines for edits and revisions", { skip: !mediaAvailable }, async (t) => {
+  const inputs = await fixture(t);
+  const first = await edit(inputs, []);
+  const { manifest } = await currentJob(inputs.root);
+  const revision = await run(process.execPath, [cli, "replan", "--project", "source", "--job", manifest.job_id],
+    { env: { ...env, DAVINCHI_DATA_DIR: inputs.root } });
+  for (const { stdout } of [first, revision]) {
+    const jobId = stdout.match(/\[([^\]]+)\] delivery status/u)[1];
+    const { manifest: job, project } = await currentJob(inputs.root, jobId);
+    const output = join(project, "edits", jobId);
+    const bundle = join(output, "final-cut-pro", "timeline.fcpxmld");
+    assert.equal(job.delivery.final_cut_pro_path, bundle);
+    assert.ok(stdout.includes(`Final Cut Pro timeline: ${bundle}`));
+    const inventory = JSON.parse(await readFile(join(output, "delivery.json"), "utf8"));
+    assert.ok(inventory.outputs.includes("final-cut-pro/timeline.fcpxmld"));
+    const xml = await readFile(join(bundle, "Info.fcpxml"), "utf8");
+    assert.equal(xml, await readFile(job.delivery.fcpxml_path, "utf8"));
+    assert.ok(xml.includes(pathToFileURL(join(project, job.edit_media.path)).href));
+  }
+});
+
 test("a fresh edit can switch dialogue on the same source", { skip: !mediaAvailable }, async (t) => {
   const inputs = await fixture(t, { scratch: "sine=frequency=435:sample_rate=48000" });
   const jobs = [];

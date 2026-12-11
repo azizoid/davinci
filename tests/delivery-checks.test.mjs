@@ -311,18 +311,39 @@ test("rejects a partial-word saved assembly with captions disabled", verifiedJob
 
 test("leaves an existing historical delivery and its captions intact", verifiedJobOptions, async (t) => {
   const { workspace, resume } = await captionJob(t);
-  const original = await resume();
+  const { final_cut_pro_path } = await resume();
+  await rm(final_cut_pro_path, { recursive: true });
   const manifest = JSON.parse(await readFile(workspace.manifestPath, "utf8"));
   delete manifest.settings.captions;
+  delete manifest.delivery.final_cut_pro_path;
   await writeJson(workspace.manifestPath, manifest);
   const outputPath = join(workspace.outputPath, "delivery.json");
+  const inventory = JSON.parse(await readFile(outputPath, "utf8"));
+  inventory.outputs = inventory.outputs.filter((entry) => entry !== "final-cut-pro/timeline.fcpxmld");
+  await writeJson(outputPath, inventory);
   const savedOutput = await readFile(outputPath, "utf8");
   const captionPath = join(workspace.outputPath, "captions.srt");
   await writeFile(captionPath, "historic subtitle content");
 
-  assert.deepEqual(await resume(), original);
+  assert.deepEqual(await resume(), manifest.delivery);
   assert.equal(await readFile(outputPath, "utf8"), savedOutput);
   assert.equal(await readFile(captionPath, "utf8"), "historic subtitle content");
+});
+
+test("rechecks the Final Cut Pro bundle when resuming publication", verifiedJobOptions, async (t) => {
+  const { workspace, resume } = await captionJob(t);
+  const delivery = await resume();
+  const manifest = JSON.parse(await readFile(workspace.manifestPath, "utf8"));
+  const xmlPath = join(delivery.final_cut_pro_path, "Info.fcpxml");
+  const xml = await readFile(xmlPath, "utf8");
+  manifest.state = "ready_to_publish";
+  await writeJson(workspace.manifestPath, manifest);
+  await writeFile(xmlPath, xml.replace("<event ", '<event uid="stale" '));
+  await assert.rejects(resume(), /Final Cut Pro bundle differs/u);
+  await rm(xmlPath);
+  await assert.rejects(resume(), /Info\.fcpxml/u);
+  await writeFile(xmlPath, xml);
+  assert.deepEqual(await resume(), delivery);
 });
 
 test("rechecks saved output artifacts before publishing an unfinished recorded delivery", verifiedJobOptions, async (t) => {

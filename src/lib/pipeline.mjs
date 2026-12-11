@@ -18,6 +18,9 @@ import { normalizeTranscript, transcribeAudio } from "./transcribe.mjs";
 import { jobIdentifiers, jobWorkspace, publishJob, readJob, storeSource, verifyJobEditMedia, verifyJobSource } from "./workspace.mjs";
 
 const VIDEO_EXTENSIONS = new Set([".mp4", ".mov", ".m4v", ".mkv", ".avi"]);
+const RESOLVE_TIMELINE = "resolve/timeline.fcpxml";
+const FINAL_CUT_BUNDLE = "final-cut-pro/timeline.fcpxmld";
+const FINAL_CUT_XML = join(FINAL_CUT_BUNDLE, "Info.fcpxml");
 
 function requireMediaRights() {
   if (process.env.WORKSPACE_RIGHTS_ATTESTED !== "true") {
@@ -239,7 +242,7 @@ function validateMode(mode) {
 
 function hostDataRoot(root) {
   const hostRoot = root === "/video-data" ? process.env.HOST_PROJECT_ROOT : root;
-  if (!hostRoot) throw new Error("HOST_PROJECT_ROOT is required to create a Resolve-importable FCPXML file.");
+  if (!hostRoot) throw new Error("HOST_PROJECT_ROOT is required to link the FCPXML timeline to media on the host.");
   return hostRoot;
 }
 
@@ -363,8 +366,8 @@ export async function runResume(root, options) {
       const captions = await checkCaptionExport(workspace, job, checks, transcript, editPlan, probe, false);
       const { outputPath } = workspace;
       const hostSourcePath = join(hostDataRoot(root), "projects", workspace.projectSlug, job.edit_media.path);
-      const timelinePath = join(outputPath, "resolve", "timeline.fcpxml");
-      await checks.check("fcpxml_handoff", () => verifyFcpXml(timelinePath, editPlan, hostSourcePath, timing.frames));
+      const bundleXml = job.delivery.final_cut_pro_path ? join(outputPath, FINAL_CUT_XML) : undefined;
+      await checks.check("fcpxml_handoff", () => verifyFcpXml(join(outputPath, RESOLVE_TIMELINE), editPlan, hostSourcePath, timing.frames, bundleXml));
       const mode = validateMode(job.settings.resolve_mode);
       if (!job.settings.dry_run && mode === "bridge") {
         const request = createResolveRequest(editPlan, jobIdentifiers(workspace, job.edit_media), job.settings.render_final);
@@ -431,20 +434,23 @@ async function deliver(root, workspace, job, analysis, editorialPlan, bridgeOver
     await writeAudioCutReviews(audioPath, [...(editorialPlan.remove_ranges || []), ...(editorialPlan.review_ranges || [])], transcript.words, reviewPath, writeJson, transcript.timing_markers);
   }
 
-  await ensureDir(join(outputPath, "resolve"));
   await writeJson(join(outputPath, "chapters.json"), { schema_version: "1.0", chapters: editPlan.chapters });
   const captions = await checkCaptionExport(workspace, job, checks, transcript, editPlan, probe, true);
-  const timelinePath = join(outputPath, "resolve", "timeline.fcpxml");
-  await writeFile(timelinePath, createFcpXml(editPlan, probe, { hostSourcePath, projectName: identifiers.projectName }), "utf8");
+  const timelinePath = join(outputPath, RESOLVE_TIMELINE);
+  const bundleXml = join(outputPath, FINAL_CUT_XML);
+  const xml = createFcpXml(editPlan, probe, { hostSourcePath, projectName: identifiers.projectName });
+  await writeText(timelinePath, xml);
+  await writeText(bundleXml, xml);
   await checkpoint(workspace, job, "planned");
-  await checks.check("fcpxml_handoff", () => verifyFcpXml(timelinePath, editPlan, hostSourcePath, timing.frames));
+  await checks.check("fcpxml_handoff", () => verifyFcpXml(timelinePath, editPlan, hostSourcePath, timing.frames, bundleXml));
   console.log(`[${job.job_id}] planned ${editPlan.segments.length} kept segments`);
 
   const delivery = {
     job_id: job.job_id,
     mode,
     status: settings.dry_run ? "dry_run" : "handoff_ready",
-    fcpxml_path: join(hostOutputPath, "resolve", "timeline.fcpxml"),
+    fcpxml_path: join(hostOutputPath, RESOLVE_TIMELINE),
+    final_cut_pro_path: join(hostOutputPath, FINAL_CUT_BUNDLE),
     treatments: { fcpxml: { framing: "planned", chapter_markers: editPlan.chapters.length } },
   };
   if (!settings.dry_run && mode === "bridge") {
@@ -517,7 +523,8 @@ async function checkCaptionExport(workspace, job, checks, transcript, editPlan, 
 
 async function writeDelivery(workspace, delivery, captions) {
   const { job_id, mode, status, treatments } = delivery;
-  const outputs = ["chapters.json", "resolve/timeline.fcpxml"];
+  const outputs = ["chapters.json", RESOLVE_TIMELINE];
+  if (delivery.final_cut_pro_path) outputs.push(FINAL_CUT_BUNDLE);
   if (captions?.warning) {
     delivery.warnings = [`Caption export skipped: ${captions.warning}`];
   } else {

@@ -8,14 +8,14 @@ Use a video with an audio track. If there are several recordings in **Videos**, 
 
 ## Set up the editor once
 
-Have Docker Desktop running and DaVinci Resolve installed. If you haven't created `.env` yet, make a copy of `.env.example` named `.env`. Add your own ElevenLabs and OpenAI keys in that file. Set `WORKSPACE_RIGHTS_ATTESTED=true` once you've confirmed you have permission to edit the recording. See the [setup guide](README.md#configure-the-project) for details.
+Have Docker Desktop running and choose Final Cut Pro or DaVinci Resolve to review the edit. If you haven't created `.env` yet, make a copy of `.env.example` named `.env`. Add your own ElevenLabs and OpenAI keys in that file. Set `WORKSPACE_RIGHTS_ATTESTED=true` once you've confirmed you have permission to edit the recording. See the [setup guide](README.md#configure-the-project) for details.
 
 ## Start the edit in Codex
 
 Open the whole project folder in Codex and say:
 
-> Edit this video and give me a Resolve timeline.
+> Edit this video and give me a Final Cut Pro timeline.
 
-Codex can run the editor and give you the output paths. Import `timeline.fcpxml` into Resolve to review the cut. The timeline is saved inside **Videos** by default. Ask for subtitles if you also want an SRT file.
+Codex can run the editor and give you both output paths. In Final Cut Pro, choose **File > Import > XML** and select `timeline.fcpxmld`. For Resolve, import `resolve/timeline.fcpxml`. The timelines are saved inside **Videos** by default. Ask for subtitles if you also want an SRT file.
 
 The editor preserves your original recording. Git ignores your recordings and edit files. See [where files live](README.md#where-your-files-live) for an option to keep your data outside the project folder.

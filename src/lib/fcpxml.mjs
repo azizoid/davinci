@@ -35,7 +35,6 @@ function xmlEscape(value) {
 
 export function createFcpXml(editPlan, probe, options) {
   const rateExpression = editPlan.timeline_timebase;
-  const rate = parseRate(rateExpression);
   const frameDuration = timeFromFrames(1, rateExpression);
   const sourceFrames = sourceFrameCount(probe);
   const timelineFrames = editPlan.segments.reduce(
@@ -68,7 +67,7 @@ export function createFcpXml(editPlan, probe, options) {
 <!DOCTYPE fcpxml>
 <fcpxml version="1.10">
   <resources>
-    <format id="r1" name="AI Edit ${rate.numerator}/${rate.denominator}" frameDuration="${frameDuration}" width="${probe.video.width}" height="${probe.video.height}" />
+    <format id="r1" frameDuration="${frameDuration}" width="${probe.video.width}" height="${probe.video.height}" />
     <asset id="r2" name="${xmlEscape(sourceName)}" start="0s" duration="${timeFromFrames(sourceFrames, rateExpression)}" hasVideo="1" hasAudio="1" format="r1">
       <media-rep kind="original-media" src="${xmlEscape(sourceUrl)}" />
     </asset>

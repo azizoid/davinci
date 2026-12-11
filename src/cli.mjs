@@ -21,6 +21,7 @@ async function main() {
   const result = await commands[command](dataRoot, options, PROJECT_ROOT);
   console.log(`[${result.job_id}] delivery status: ${result.status.replaceAll("_", " ")}`);
   console.log(`[${result.job_id}] Resolve timeline handoff: ${result.fcpxml_path}`);
+  if (result.final_cut_pro_path) console.log(`[${result.job_id}] Final Cut Pro timeline: ${result.final_cut_pro_path}`);
   if (result.project_export_path) console.log(`[${result.job_id}] Resolve project export: ${result.project_export_path}`);
   if (result.render_path) console.log(`[${result.job_id}] rendered: ${result.render_path}`);
   for (const warning of result.warnings || []) console.warn(warning);
@@ -51,7 +52,7 @@ function parseArgs(args) {
 }
 
 function printHelp() {
-  console.log(`Usage:\n  node src/cli.mjs edit [--source <file>] [--audio-track <zero-based audio ordinal>] [--keyterms "Codex,Claude"] [--music <file>] [--render-final] [--captions] [--dry-run]\n  node src/cli.mjs replan --project <slug> --job <job-id> [--captions]\n  node src/cli.mjs resume --project <slug> --job <job-id>\n\nDrop a recording into Videos and run edit. Data stays in Videos by default or in DAVINCHI_DATA_DIR if configured. The default edit prepares an editable FCPXML cut timeline. --render-final creates an MP4 preview. --captions exports a separate SRT file. replan reuses cached transcription and never renders. resume uses the saved plan and delivery settings.`);
+  console.log(`Usage:\n  node src/cli.mjs edit [--source <file>] [--audio-track <zero-based audio ordinal>] [--keyterms "Codex,Claude"] [--music <file>] [--render-final] [--captions] [--dry-run]\n  node src/cli.mjs replan --project <slug> --job <job-id> [--captions]\n  node src/cli.mjs resume --project <slug> --job <job-id>\n\nDrop a recording into Videos and run edit. Data stays in Videos by default or in DAVINCHI_DATA_DIR if configured. The default edit exports a Final Cut Pro bundle (.fcpxmld) and a Resolve timeline (.fcpxml). --render-final creates an MP4 preview. --captions exports a separate SRT file. replan reuses cached transcription and never renders. resume uses the saved plan and delivery settings.`);
 }
 
 main().catch((error) => {
