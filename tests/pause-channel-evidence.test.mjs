@@ -139,7 +139,7 @@ for (const interruptedStage of ["render", "publish"]) {
     else await mkdir(join(projectPath, "project.json"), { recursive: true });
     await assert.rejects(runEdit(data.directory, {
       source: data.media.editPath, project, transcriber: "mock", mockTranscript,
-      resolveMode: "fcpxml", renderFinal: interruptedStage === "render", music,
+      resolveMode: "fcpxml", target: "both", renderFinal: interruptedStage === "render", music,
     }), interruptedStage === "render" ? /Command failed: ffmpeg/u : /EISDIR/u);
     const [jobId] = await readdir(join(projectPath, ".work"));
     const workspace = jobWorkspace(data.directory, project, jobId);

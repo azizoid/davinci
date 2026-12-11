@@ -2,7 +2,7 @@
 
 Drop your recording into **Videos**, then open the project in Codex and say **“Edit this video.”** [Start here for the first edit](START-HERE.md).
 
-The editor runs through Docker and exports the same editable timeline to Final Cut Pro and DaVinci Resolve, including cuts, punch-ins, and chapter markers. Add `--captions` for a separate SRT file or `--render-final` for an MP4 preview.
+The editor runs through Docker and exports an editable timeline to Final Cut Pro, DaVinci Resolve, or both, including cuts, punch-ins, and chapter markers. Add `--captions` for a separate SRT file or `--render-final` for an MP4 preview.
 
 ## First E2E Slice
 
@@ -69,6 +69,7 @@ TRANSCRIBER=elevenlabs
 LANGUAGE_CODE=
 EDITOR_PROVIDER=openai
 EDITOR_MODEL=gpt-5.6
+EXPORT_TARGET=both
 RESOLVE_BRIDGE_URL=http://host.docker.internal:8787
 ```
 
@@ -90,7 +91,7 @@ The source is copied unchanged into `projects/<video-slug>/raw/` under the data 
 
 ### Export an editable timeline
 
-The default `RESOLVE_MODE=fcpxml` prepares both timeline exports in one run. You can run the export with both editing apps closed.
+New edits export both timelines by default. To choose a preferred editor, set `EXPORT_TARGET=final-cut-pro` or `EXPORT_TARGET=resolve` in `.env`. Use `EXPORT_TARGET=both` to export both timelines. With the default `RESOLVE_MODE=fcpxml`, you can run the export with both apps closed.
 
 From the repository root:
 
@@ -99,7 +100,7 @@ docker compose build
 docker compose run --rm editor edit
 ```
 
-The command prints the host paths for both editors.
+To override the setting for one run, use `docker compose run --rm editor edit --target final-cut-pro`, substituting `resolve` or `both` as needed. The command prints the path for each selected editor.
 
 - **Final Cut Pro** — choose **File > Import > XML**, select the **timeline.fcpxmld** bundle, then choose a destination library if prompted. Open the imported project in its event to continue editing. [Apple’s XML import guide](https://support.apple.com/guide/final-cut-pro/verdbd66ae/mac)
 - **DaVinci Resolve** — choose **File > Import Timeline > FCPXML** and select **resolve/timeline.fcpxml**.
@@ -130,11 +131,11 @@ docker compose run --rm editor resume --project <video-slug> --job <job-id>
 
 Subtitles are optional. If a requested SRT fails validation, the editor delivers the timeline and records a warning in `delivery.json`. Word boundaries are checked on every edit. New revisions inherit the caption setting, and `replan --captions` enables it for a revision.
 
-Resume uses the job's saved delivery settings. It prints the existing output paths for a completed job. Use `replan --project <video-slug> --job <job-id>` to make a new FCPXML revision with the recorded track and cached transcription. For older jobs with multiple audio tracks, replan checks that the saved analysis WAV matches the current selection before reusing its transcription.
+Resume uses the job's saved delivery settings. It prints the existing output paths for a completed job. Use `replan --project <video-slug> --job <job-id>` to make a new FCPXML revision with the recorded track and cached transcription. Revisions inherit the saved target, or use the configured default for older jobs without that setting. Add `--target` to choose another editor for the revision. For older jobs with multiple audio tracks, replan checks that the saved analysis WAV matches the current selection before reusing its transcription.
 
 ### Optional Studio Bridge
 
-The native bridge can build the timeline directly in Resolve and apply Voice Isolation to the dialogue track. Voice Isolation automation requires DaVinci Resolve Studio 20.1 or later; the default FCPXML path remains available for other setups.
+The native bridge can build the timeline directly in Resolve and apply Voice Isolation to the dialogue track when Resolve is a selected target. The Final Cut Pro target skips the bridge and uses FFmpeg for a requested preview. Voice Isolation automation requires DaVinci Resolve Studio 20.1 or later.
 
 Open Resolve, enable **System > General > External scripting > Local**, and leave Resolve running. Start the bridge:
 
@@ -147,7 +148,7 @@ DAVINCHI_DATA_DIR="$PWD/Videos" \
 Use the same data folder as Docker Compose. If you configured a custom or original workspace in `.env`, substitute its absolute path for `"$PWD/Videos"`. Keep Resolve and the bridge process running, then run:
 
 ```sh
-docker compose run --rm -e RESOLVE_MODE=bridge editor edit --source /workspace/Videos/your-video.mov --project your-video
+docker compose run --rm -e RESOLVE_MODE=bridge editor edit --target resolve --source /workspace/Videos/your-video.mov --project your-video
 ```
 
 Bridge mode creates and saves an editable Resolve project and timeline, then applies native Voice Isolation to audio track 1 at 70%. It does not render an MP4 unless `--render-final` is added. If Voice Isolation is unavailable in the installed edition or version, the timeline is still created and the command reports that the effect was skipped.
@@ -171,8 +172,8 @@ projects/your-video/
 |   |-- chapters.json
 |   |-- delivery.json                 # output inventory and status
 |   |-- assets/chapter-*.txt
-|   |-- final-cut-pro/timeline.fcpxmld
-|   `-- resolve/timeline.fcpxml
+|   |-- final-cut-pro/timeline.fcpxmld # when Final Cut Pro is selected
+|   `-- resolve/timeline.fcpxml        # when Resolve is selected
 `-- .work/<job-id>/
     |-- analysis/editorial-view.md
     |-- plan/editorial-plan.json
@@ -184,7 +185,7 @@ The `.work/` directory contains private analysis, plans, and Resolve execution a
 
 For variable-frame-rate recordings, the editor makes a constant-frame-rate ProRes MOV and uses it for the timeline, captions, and preview. It uses the recording's nominal rate when it matches a standard edit rate, otherwise it uses 30 fps. The ProRes copy can take substantially more space than the original. Keep `media/<job-id>/edit.mov` alongside the original for as long as any published timeline references it. Constant-frame-rate recordings with a single audio track can be edited directly from the original.
 
-**Handoff ready** means the FCPXML source reference and clip timing passed checks against the saved edit plan. For new deliveries the editor also checks that the Final Cut Pro bundle contains the same timeline. Import the timeline in your editing app to review playback. Bridge mode verifies the observed audio and video cuts before publishing. Preview and Resolve render checks confirm audio and video streams and compare duration with the plan.
+**Handoff ready** means the FCPXML source reference and clip timing passed checks against the saved edit plan. When both editors are selected, the exporter also checks that the two timelines match. Import the timeline in your editing app to review playback. Bridge mode verifies the observed audio and video cuts before publishing. Preview and Resolve render checks confirm audio and video streams and compare duration with the plan.
 
 ### Dry Run
 

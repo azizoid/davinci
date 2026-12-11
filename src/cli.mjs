@@ -20,7 +20,7 @@ async function main() {
   if (command === "resume" && options.captions) throw new Error("Resume uses saved caption settings. Use replan --captions to request subtitles.");
   const result = await commands[command](dataRoot, options, PROJECT_ROOT);
   console.log(`[${result.job_id}] delivery status: ${result.status.replaceAll("_", " ")}`);
-  console.log(`[${result.job_id}] Resolve timeline handoff: ${result.fcpxml_path}`);
+  if (result.fcpxml_path) console.log(`[${result.job_id}] Resolve timeline handoff: ${result.fcpxml_path}`);
   if (result.final_cut_pro_path) console.log(`[${result.job_id}] Final Cut Pro timeline: ${result.final_cut_pro_path}`);
   if (result.project_export_path) console.log(`[${result.job_id}] Resolve project export: ${result.project_export_path}`);
   if (result.render_path) console.log(`[${result.job_id}] rendered: ${result.render_path}`);
@@ -35,7 +35,10 @@ function parseArgs(args) {
     if (argument === "--dry-run") options.dryRun = true;
     else if (argument === "--captions") options.captions = true;
     else if (argument === "--render-final") options.renderFinal = true;
-    else if (argument === "--audio-track") {
+    else if (argument === "--target") {
+      if (!args[index + 1] || args[index + 1].startsWith("--")) throw new Error("--target requires final-cut-pro, resolve, or both.");
+      options.target = args[++index];
+    } else if (argument === "--audio-track") {
       options.audioTrack = args[index + 1] && !args[index + 1].startsWith("--") ? args[++index] : null;
     } else if (argument === "--source") options.source = args[++index];
     else if (argument === "--project") options.project = args[++index];
@@ -52,7 +55,13 @@ function parseArgs(args) {
 }
 
 function printHelp() {
-  console.log(`Usage:\n  node src/cli.mjs edit [--source <file>] [--audio-track <zero-based audio ordinal>] [--keyterms "Codex,Claude"] [--music <file>] [--render-final] [--captions] [--dry-run]\n  node src/cli.mjs replan --project <slug> --job <job-id> [--captions]\n  node src/cli.mjs resume --project <slug> --job <job-id>\n\nDrop a recording into Videos and run edit. Data stays in Videos by default or in DAVINCHI_DATA_DIR if configured. The default edit exports a Final Cut Pro bundle (.fcpxmld) and a Resolve timeline (.fcpxml). --render-final creates an MP4 preview. --captions exports a separate SRT file. replan reuses cached transcription and never renders. resume uses the saved plan and delivery settings.`);
+  console.log(`Usage:
+  node src/cli.mjs edit [--target <final-cut-pro|resolve|both>] [--source <file>] [--audio-track <zero-based audio ordinal>] [--keyterms "Codex,Claude"] [--music <file>] [--render-final] [--captions] [--dry-run]
+  node src/cli.mjs replan --project <slug> --job <job-id> [--target <final-cut-pro|resolve|both>] [--captions]
+  node src/cli.mjs resume --project <slug> --job <job-id>
+
+Set EXPORT_TARGET in .env to choose the default for new edits (default: both). Pass --target to override it for one edit or revision.
+Drop a recording into Videos and run edit. Data stays in Videos by default or in DAVINCHI_DATA_DIR if configured. --render-final creates an MP4 preview. --captions exports a separate SRT file. replan reuses cached transcription and inherits the saved target. resume uses the saved plan and delivery settings.`);
 }
 
 main().catch((error) => {

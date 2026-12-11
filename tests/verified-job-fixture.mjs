@@ -35,7 +35,7 @@ export async function makeVerifiedJob(t, { project, words, rate, frames, duratio
   const model = t.mock.method(globalThis, "fetch", async () => { throw new Error(interrupted); });
   try {
     await assert.rejects(runEdit(root, {
-      project, source: input, transcriber: "mock", mockTranscript, resolveMode: "fcpxml",
+      project, source: input, transcriber: "mock", mockTranscript, resolveMode: "fcpxml", target: "both",
       ...(captions === undefined ? {} : { captions }),
     }), { message: interrupted });
   } finally {

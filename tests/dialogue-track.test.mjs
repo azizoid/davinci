@@ -12,7 +12,7 @@ import { run } from "../src/lib/runtime.mjs";
 
 const cli = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
 const transcript = fileURLToPath(new URL("fixtures/mock-transcript.json", import.meta.url));
-const env = { ...process.env, WORKSPACE_RIGHTS_ATTESTED: "true", TRANSCRIBER: "mock", EDITOR_PROVIDER: "heuristic", RESOLVE_MODE: "fcpxml", OPENAI_API_KEY: "", ELEVENLABS_API_KEY: "" };
+const env = { ...process.env, WORKSPACE_RIGHTS_ATTESTED: "true", TRANSCRIBER: "mock", EDITOR_PROVIDER: "heuristic", EXPORT_TARGET: "both", RESOLVE_MODE: "fcpxml", OPENAI_API_KEY: "", ELEVENLABS_API_KEY: "" };
 const streams = [
   { stream_index: 1, audio_ordinal: 0, is_default: false, title: "Scratch" },
   { stream_index: 3, audio_ordinal: 1, is_default: true, title: "Dialogue", language: "eng" },
@@ -61,9 +61,9 @@ async function fixture(t, {
   return { root, source };
 }
 
-function edit({ root, source }, args = []) {
+function edit({ root, source }, args = [], overrides = {}) {
   return run(process.execPath, [cli, "edit", "--source", source, "--mock-transcript", transcript, ...args],
-    { env: { ...env, DAVINCHI_DATA_DIR: root } });
+    { env: { ...env, DAVINCHI_DATA_DIR: root, ...overrides } });
 }
 
 async function currentJob(root, jobId) {
@@ -162,6 +162,52 @@ test("the CLI delivers matching Final Cut Pro and Resolve timelines for edits an
     assert.equal(xml, await readFile(job.delivery.fcpxml_path, "utf8"));
     assert.ok(xml.includes(pathToFileURL(join(project, job.edit_media.path)).href));
   }
+});
+
+test("selects only the requested timeline and keeps that choice through resume and replan", { skip: !mediaAvailable }, async (t) => {
+  const inputs = await fixture(t);
+  const { root } = inputs;
+  await writeFile(join(root, ".env"), "EXPORT_TARGET=final-cut-pro\nRESOLVE_MODE=bridge\n");
+  const configured = { PROJECT_ROOT: root, EXPORT_TARGET: undefined, RESOLVE_MODE: undefined };
+  const command = (args, target) => run(process.execPath, [cli, ...args],
+    { env: { ...env, DAVINCHI_DATA_DIR: root, EXPORT_TARGET: target } });
+  async function checkExport({ stdout }, target) {
+    const jobId = stdout.match(/\[([^\]]+)\] delivery status/u)[1];
+    const { manifest, work, project } = await currentJob(root, jobId);
+    const output = join(project, "edits", jobId);
+    const inventory = JSON.parse(await readFile(join(output, "delivery.json"), "utf8"));
+    assert.equal(manifest.settings.export_target, target);
+    for (const [editor, file, key, label] of [
+      ["final-cut-pro", "final-cut-pro/timeline.fcpxmld", "final_cut_pro_path", "Final Cut Pro timeline"],
+      ["resolve", "resolve/timeline.fcpxml", "fcpxml_path", "Resolve timeline handoff"],
+    ]) {
+      const selected = editor === target;
+      assert.equal(stdout.includes(label), selected);
+      assert.equal(inventory.outputs.includes(file), selected);
+      assert.equal(manifest.delivery[key], selected ? join(output, file) : undefined);
+      const xml = editor === "resolve" ? join(output, file) : join(output, file, "Info.fcpxml");
+      if (selected) assert.match(await readFile(xml, "utf8"), /<asset-clip/u);
+      else await assert.rejects(readFile(xml), { code: "ENOENT" });
+    }
+    return { jobId, manifest, work };
+  }
+
+  const first = await checkExport(await edit(inputs, ["--render-final"], configured), "final-cut-pro");
+  assert.equal(first.manifest.delivery.status, "preview_verified");
+  const jobArgs = ["--project", "source", "--job", first.jobId];
+  first.manifest.state = "ready_to_publish";
+  await writeFile(join(first.work, "job.json"), JSON.stringify(first.manifest));
+  await checkExport(await command(["resume", ...jobArgs], "resolve"), "final-cut-pro");
+  await checkExport(await command(["replan", ...jobArgs], "resolve"), "final-cut-pro");
+  await checkExport(await command(["replan", ...jobArgs, "--target", "resolve"], "final-cut-pro"), "resolve");
+  await checkExport(await edit(inputs, ["--target", "resolve"], { EXPORT_TARGET: "final-cut-pro" }), "resolve");
+});
+
+test("the CLI rejects invalid or missing export targets and target overrides on resume", async () => {
+  for (const args of [["edit", "--target"], ["edit", "--target", "--captions"], ["edit", "--target", "other"]]) {
+    await assert.rejects(run(process.execPath, [cli, ...args], { env }), /target.*final-cut-pro.*resolve.*both/iu);
+  }
+  await assert.rejects(run(process.execPath, [cli, "resume", "--target", "resolve"], { env }), /saved export target/iu);
 });
 
 test("a fresh edit can switch dialogue on the same source", { skip: !mediaAvailable }, async (t) => {

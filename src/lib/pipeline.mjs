@@ -240,6 +240,20 @@ function validateMode(mode) {
   return mode;
 }
 
+function validateTarget(target) {
+  if (!["both", "resolve", "final-cut-pro"].includes(target)) {
+    throw new Error(`Unknown export target '${target}'. Use final-cut-pro, resolve, or both.`);
+  }
+  return target;
+}
+
+function timelineFiles(outputPath, target) {
+  return {
+    resolveXml: target !== "final-cut-pro" ? join(outputPath, RESOLVE_TIMELINE) : undefined,
+    bundleXml: target !== "resolve" ? join(outputPath, FINAL_CUT_XML) : undefined,
+  };
+}
+
 function hostDataRoot(root) {
   const hostRoot = root === "/video-data" ? process.env.HOST_PROJECT_ROOT : root;
   if (!hostRoot) throw new Error("HOST_PROJECT_ROOT is required to link the FCPXML timeline to media on the host.");
@@ -248,12 +262,13 @@ function hostDataRoot(root) {
 
 export async function runEdit(root, options, projectRoot = root) {
   requireMediaRights();
-  const mode = validateMode(options.resolveMode || process.env.RESOLVE_MODE || "fcpxml");
+  const target = validateTarget(options.target ?? process.env.EXPORT_TARGET ?? "both");
+  const mode = target === "final-cut-pro" ? "fcpxml" : validateMode(options.resolveMode || process.env.RESOLVE_MODE || "fcpxml");
   const source = options.source ? resolve(options.source) : await discoverSource(projectRoot, root);
   if (!(await fileExists(source))) throw new Error(`Source file does not exist: ${source}`);
   const workspace = jobWorkspace(root, slugify(options.project || basename(source, extname(source))));
   const sourceRef = await storeSource(workspace, source);
-  const settings = { resolve_mode: mode, render_final: Boolean(options.renderFinal), dry_run: Boolean(options.dryRun), captions: Boolean(options.captions) };
+  const settings = { export_target: target, resolve_mode: mode, render_final: Boolean(options.renderFinal), dry_run: Boolean(options.dryRun), captions: Boolean(options.captions) };
   const job = newJob(workspace, sourceRef, settings);
   return runJob(workspace, job, async () => {
     await checkpoint(workspace, job, "ingested");
@@ -276,10 +291,11 @@ export async function runReplan(root, options) {
   requireMediaRights();
   const previous = requestedJob(root, options, "replan");
   const previousJob = await readJob(previous);
+  const target = validateTarget(options.target ?? previousJob.settings?.export_target ?? process.env.EXPORT_TARGET ?? "both");
   const source = await verifyJobSource(previous, previousJob.source);
   const workspace = jobWorkspace(root, previous.projectSlug);
   const captions = options.captions ?? previousJob.settings?.captions ?? true;
-  const job = newJob(workspace, source, { resolve_mode: "fcpxml", render_final: false, dry_run: false, captions }, previous.jobId);
+  const job = newJob(workspace, source, { export_target: target, resolve_mode: "fcpxml", render_final: false, dry_run: false, captions }, previous.jobId);
   return runJob(workspace, job, async () => {
     const previousTrack = previousJob.settings?.dialogue_track;
     if (previousTrack) job.settings.dialogue_track = previousTrack;
@@ -318,6 +334,7 @@ async function checkSavedReviewCoverage(workspace, editorialPlan) {
 }
 
 export async function runResume(root, options) {
+  if (options.target !== undefined) throw new Error("Resume uses the saved export target. Use replan --target to choose a different editor.");
   const workspace = requestedJob(root, options, "resume");
   if (!(await fileExists(workspace.manifestPath))) throw new Error(`No saved job ${workspace.jobId} in project ${workspace.projectSlug}.`);
   return runJob(workspace, null, async (job) => {
@@ -366,8 +383,10 @@ export async function runResume(root, options) {
       const captions = await checkCaptionExport(workspace, job, checks, transcript, editPlan, probe, false);
       const { outputPath } = workspace;
       const hostSourcePath = join(hostDataRoot(root), "projects", workspace.projectSlug, job.edit_media.path);
-      const bundleXml = job.delivery.final_cut_pro_path ? join(outputPath, FINAL_CUT_XML) : undefined;
-      await checks.check("fcpxml_handoff", () => verifyFcpXml(join(outputPath, RESOLVE_TIMELINE), editPlan, hostSourcePath, timing.frames, bundleXml));
+      // Older deliveries always included Resolve, with the bundle added in later versions.
+      const target = validateTarget(job.settings.export_target ?? (job.delivery.final_cut_pro_path ? "both" : "resolve"));
+      const { resolveXml, bundleXml } = timelineFiles(outputPath, target);
+      await checks.check("fcpxml_handoff", () => verifyFcpXml(resolveXml, editPlan, hostSourcePath, timing.frames, bundleXml));
       const mode = validateMode(job.settings.resolve_mode);
       if (!job.settings.dry_run && mode === "bridge") {
         const request = createResolveRequest(editPlan, jobIdentifiers(workspace, job.edit_media), job.settings.render_final);
@@ -379,7 +398,7 @@ export async function runResume(root, options) {
         await checks.check(renderCheck, () => verifyRender(join(outputPath, "final.mp4"), timing));
       }
       await checks.finish();
-      await writeDelivery(workspace, job.delivery, captions);
+      await writeDelivery(workspace, job.delivery, captions, target);
       await finish(workspace, job);
       return job.delivery;
     }
@@ -399,6 +418,7 @@ async function deliver(root, workspace, job, analysis, editorialPlan, bridgeOver
   const { transcript, observations, probe, sourceTiming, alignment } = analysis;
   const { outputPath, planPath, analysisPath, resolvePath } = workspace;
   const settings = job.settings;
+  const target = validateTarget(settings.export_target ?? "both");
   const mode = validateMode(settings.resolve_mode);
   const editMedia = job.edit_media || job.source;
   const identifiers = jobIdentifiers(workspace, editMedia);
@@ -436,21 +456,20 @@ async function deliver(root, workspace, job, analysis, editorialPlan, bridgeOver
 
   await writeJson(join(outputPath, "chapters.json"), { schema_version: "1.0", chapters: editPlan.chapters });
   const captions = await checkCaptionExport(workspace, job, checks, transcript, editPlan, probe, true);
-  const timelinePath = join(outputPath, RESOLVE_TIMELINE);
-  const bundleXml = join(outputPath, FINAL_CUT_XML);
+  const { resolveXml, bundleXml } = timelineFiles(outputPath, target);
   const xml = createFcpXml(editPlan, probe, { hostSourcePath, projectName: identifiers.projectName });
-  await writeText(timelinePath, xml);
-  await writeText(bundleXml, xml);
+  if (resolveXml) await writeText(resolveXml, xml);
+  if (bundleXml) await writeText(bundleXml, xml);
   await checkpoint(workspace, job, "planned");
-  await checks.check("fcpxml_handoff", () => verifyFcpXml(timelinePath, editPlan, hostSourcePath, timing.frames, bundleXml));
+  await checks.check("fcpxml_handoff", () => verifyFcpXml(resolveXml, editPlan, hostSourcePath, timing.frames, bundleXml));
   console.log(`[${job.job_id}] planned ${editPlan.segments.length} kept segments`);
 
   const delivery = {
     job_id: job.job_id,
     mode,
     status: settings.dry_run ? "dry_run" : "handoff_ready",
-    fcpxml_path: join(hostOutputPath, RESOLVE_TIMELINE),
-    final_cut_pro_path: join(hostOutputPath, FINAL_CUT_BUNDLE),
+    ...(resolveXml && { fcpxml_path: join(hostOutputPath, RESOLVE_TIMELINE) }),
+    ...(bundleXml && { final_cut_pro_path: join(hostOutputPath, FINAL_CUT_BUNDLE) }),
     treatments: { fcpxml: { framing: "planned", chapter_markers: editPlan.chapters.length } },
   };
   if (!settings.dry_run && mode === "bridge") {
@@ -503,7 +522,7 @@ async function deliver(root, workspace, job, analysis, editorialPlan, bridgeOver
   }
 
   await checks.finish();
-  await writeDelivery(workspace, delivery, captions);
+  await writeDelivery(workspace, delivery, captions, target);
   job.delivery = delivery;
   await finish(workspace, job);
   return delivery;
@@ -521,10 +540,11 @@ async function checkCaptionExport(workspace, job, checks, transcript, editPlan, 
   }, { optional: true });
 }
 
-async function writeDelivery(workspace, delivery, captions) {
+async function writeDelivery(workspace, delivery, captions, target) {
   const { job_id, mode, status, treatments } = delivery;
-  const outputs = ["chapters.json", RESOLVE_TIMELINE];
-  if (delivery.final_cut_pro_path) outputs.push(FINAL_CUT_BUNDLE);
+  const outputs = ["chapters.json"];
+  if (target !== "final-cut-pro") outputs.push(RESOLVE_TIMELINE);
+  if (target !== "resolve") outputs.push(FINAL_CUT_BUNDLE);
   if (captions?.warning) {
     delivery.warnings = [`Caption export skipped: ${captions.warning}`];
   } else {

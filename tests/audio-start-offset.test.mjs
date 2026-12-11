@@ -145,7 +145,7 @@ test("legacy shifts clip words and events against picture boundaries", () => {
 
 function mockProviders(t, { cut = 0, allowSpeech = true } = {}) {
   const values = {
-    WORKSPACE_RIGHTS_ATTESTED: "true", TRANSCRIBER: "elevenlabs", EDITOR_PROVIDER: "openai",
+    WORKSPACE_RIGHTS_ATTESTED: "true", TRANSCRIBER: "elevenlabs", EDITOR_PROVIDER: "openai", EXPORT_TARGET: "both",
     OPENAI_API_KEY: "offline-editor-test", ELEVENLABS_API_KEY: "offline-speech-test",
   };
   const old = Object.fromEntries(Object.keys(values).map((key) => [key, process.env[key]]));

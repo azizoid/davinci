@@ -269,6 +269,7 @@ test("drops stale optional captions before publishing an unfinished recorded del
   const job = JSON.parse(await readFile(workspace.manifestPath, "utf8"));
   job.state = "ready_to_publish";
   job.delivery = { job_id: job.job_id, status: "handoff_ready" };
+  delete job.settings.export_target;
   await writeJson(workspace.manifestPath, job);
   const saved = { ...captionPlan, plan_id: workspace.jobId };
   await writeJson(join(workspace.planPath, "edit-plan.json"), saved);
@@ -315,6 +316,7 @@ test("leaves an existing historical delivery and its captions intact", verifiedJ
   await rm(final_cut_pro_path, { recursive: true });
   const manifest = JSON.parse(await readFile(workspace.manifestPath, "utf8"));
   delete manifest.settings.captions;
+  delete manifest.settings.export_target;
   delete manifest.delivery.final_cut_pro_path;
   await writeJson(workspace.manifestPath, manifest);
   const outputPath = join(workspace.outputPath, "delivery.json");
@@ -358,6 +360,7 @@ test("rechecks saved output artifacts before publishing an unfinished recorded d
       const job = JSON.parse(await readFile(workspace.manifestPath, "utf8"));
       job.state = "ready_to_publish";
       job.settings.resolve_mode = mode;
+      delete job.settings.export_target;
       job.settings.render_final = renderFinal;
       job.delivery = { job_id: job.job_id, status: "handoff_ready", mode };
       await writeJson(workspace.manifestPath, job);

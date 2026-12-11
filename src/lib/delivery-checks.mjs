@@ -218,8 +218,8 @@ export async function verifyCaptions(srtPath, transcript, editPlan, probe) {
 }
 
 // The serializer writes a restricted FCPXML layout. Check the actual file's media URL and clip timing.
-export async function verifyFcpXml(path, plan, hostSourcePath, timelineFrames, bundleXmlPath) {
-  const xml = await readFile(path, "utf8");
+export async function verifyFcpXml(resolveXmlPath, plan, hostSourcePath, timelineFrames, bundleXmlPath) {
+  const xml = await readFile(resolveXmlPath ?? bundleXmlPath, "utf8");
   const [, asset = "", mediaElements = ""] = xml.match(/(<asset\s[^>]*>)([\s\S]*?)<\/asset>/u) || [];
   const media = mediaElements.match(/<media-rep\s[^>]*>/u)?.[0] || "";
   const sourceUrl = pathToFileURL(hostSourcePath).href;
@@ -246,14 +246,14 @@ export async function verifyFcpXml(path, plan, hostSourcePath, timelineFrames, b
     })) {
     throw new Error("FCPXML clip ranges or timeline duration differ from the saved edit plan.");
   }
-  const result = { clips: clips.length, imported_into_resolve: false };
-  if (bundleXmlPath) {
-    if (await readFile(bundleXmlPath, "utf8") !== xml) {
-      throw new Error("Final Cut Pro bundle differs from the verified FCPXML timeline.");
-    }
-    result.imported_into_final_cut_pro = false;
+  if (resolveXmlPath && bundleXmlPath && await readFile(bundleXmlPath, "utf8") !== xml) {
+    throw new Error("Final Cut Pro bundle differs from the verified FCPXML timeline.");
   }
-  return result;
+  return {
+    clips: clips.length,
+    ...(resolveXmlPath && { imported_into_resolve: false }),
+    ...(bundleXmlPath && { imported_into_final_cut_pro: false }),
+  };
 }
 
 function attribute(tag, name) {

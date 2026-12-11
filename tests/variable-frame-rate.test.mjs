@@ -251,7 +251,7 @@ async function editFixture(t, fixtureOptions) {
       else process.env[key] = value;
     }
   });
-  return { root, source, options: { source, project: "fixture", transcriber: "mock", mockTranscript: transcript, resolveMode: "fcpxml", renderFinal: true } };
+  return { root, source, options: { source, project: "fixture", transcriber: "mock", mockTranscript: transcript, resolveMode: "fcpxml", target: "both", renderFinal: true } };
 }
 
 test("keeps the final word at a millisecond-rounded MKV picture end", needsMediaTools, async (t) => {
