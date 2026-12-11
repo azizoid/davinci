@@ -37,7 +37,7 @@ export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, pr
   const framesPerSecond = parseRational(plan.source_timebase);
   const chapterFiles = await writeChapterTitleFiles(plan.chapters || [], projectAssetsPath);
   filterParts.push(
-    `[0:a:0]highpass=f=75,lowpass=f=15000,afftdn=nr=8:nf=-48:tn=1,` +
+    `[0:${probe.audio.stream_index}]highpass=f=75,lowpass=f=15000,afftdn=nr=8:nf=-48:tn=1,` +
     `acompressor=threshold=0.09:ratio=2.2:attack=20:release=220:makeup=1.2,` +
     `asplit=${segments.length}${segments.map((_, index) => `[clean${index}]`).join("")}`,
   );
@@ -68,7 +68,7 @@ export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, pr
       );
     }
     videoFilters.push("format=yuv420p");
-    filterParts.push(`[0:v:0]${videoFilters.join(",")}[v${index}]`);
+    filterParts.push(`[0:${probe.video.stream_index}]${videoFilters.join(",")}[v${index}]`);
 
     filterParts.push(
       `[clean${index}]atrim=start=${startSeconds}:end=${endSeconds},asetpts=PTS-STARTPTS,` +

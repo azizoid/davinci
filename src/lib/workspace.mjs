@@ -75,7 +75,7 @@ export async function verifyJobEditMedia(workspace, source, editMedia) {
   if (editMedia?.source_sha256 !== source.sha256 || !/^[a-f0-9]{64}$/u.test(editMedia.sha256)) throw missing();
   if (editMedia.kind === "original") {
     if (editMedia.path !== source.path || editMedia.sha256 !== source.sha256) throw missing();
-  } else if (editMedia.kind !== "cfr" || !/^media\/[\p{Letter}\p{Number}_-]+\/edit\.mov$/u.test(editMedia.path)) {
+  } else if (!["cfr", "selected_audio"].includes(editMedia.kind) || !/^media\/[\p{Letter}\p{Number}_-]+\/edit\.mov$/u.test(editMedia.path)) {
     throw missing();
   }
   const path = join(workspace.projectPath, editMedia.path);
@@ -84,13 +84,13 @@ export async function verifyJobEditMedia(workspace, source, editMedia) {
   return editMedia;
 }
 
-export function jobIdentifiers(workspace, source) {
+export function jobIdentifiers(workspace, editMedia) {
   const projectPath = `/workspace/projects/${workspace.projectSlug}`;
   const outputPath = `${projectPath}/${workspace.editPath}`;
   return {
     jobId: workspace.jobId,
     projectPath: outputPath,
-    sourcePath: `${projectPath}/${source.path}`,
+    sourcePath: `${projectPath}/${editMedia.path}`,
     projectName: `AI Edit - ${workspace.jobId}`,
   };
 }

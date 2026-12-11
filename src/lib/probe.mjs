@@ -21,7 +21,7 @@ export async function probeMedia(sourcePath) {
   const audioStreams = (raw.streams || []).filter((stream) => stream.codec_type === "audio").map(audioStream);
 
   if (!video) throw new Error("The source does not contain a video stream.");
-  if (!audioStreams.length) throw new Error("The source does not contain an audio stream.");
+  const { audio_ordinal: audioOrdinal } = selectDialogueTrack(audioStreams);
 
   return {
     format: {
@@ -51,7 +51,7 @@ export async function probeMedia(sourcePath) {
       duration_s: video.duration ? Number(video.duration) : null,
       frames: video.nb_frames ? Number(video.nb_frames) : null,
     },
-    audio: audioStreams[0],
+    audio: audioStreams[audioOrdinal],
     audio_streams: audioStreams,
   };
 }
@@ -222,12 +222,38 @@ export async function probeDecodedAudioBounds(path, audio) {
   return { first, duration: end - first, packetSeconds };
 }
 
-export async function extractAnalysisAudio(sourcePath, outputPath) {
+export function selectDialogueTrack(audioStreams, requestedOrdinal) {
+  if (!audioStreams.length) {
+    throw new Error("The source does not contain an audio stream. Available audio tracks: none.");
+  }
+  const tracks = [...audioStreams].sort((a, b) => a.audio_ordinal - b.audio_ordinal);
+  if (requestedOrdinal === undefined) {
+    const defaultTrack = tracks.find((track) => track.is_default);
+    return { ...(defaultTrack || tracks[0]), reason: defaultTrack ? "default" : "first" };
+  }
+  const ordinal = typeof requestedOrdinal === "number" || /^\d+$/u.test(requestedOrdinal)
+    ? Number(requestedOrdinal)
+    : NaN;
+  const requested = Number.isSafeInteger(ordinal) && ordinal >= 0
+    ? tracks.find((track) => track.audio_ordinal === ordinal)
+    : null;
+  if (!requested) {
+    const descriptions = tracks.map((track) => {
+      const details = [track.title, track.language, track.channel_layout || track.codec].filter(Boolean);
+      return `${track.audio_ordinal} (stream ${track.stream_index}${details.length ? `, ${details.join(", ")}` : ""})`;
+    });
+    throw new Error(`--audio-track requires an available zero-based audio ordinal. Available audio tracks: ${descriptions.join("; ")}.`);
+  }
+  return { ...requested, reason: "explicit" };
+}
+
+export async function extractAnalysisAudio(sourcePath, outputPath, streamIndex) {
   await run("ffmpeg", [
     "-y",
     "-i",
     sourcePath,
-    "-vn",
+    "-map",
+    `0:${streamIndex}`,
     "-ac",
     "1",
     "-ar",

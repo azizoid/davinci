@@ -4,10 +4,11 @@ import { basename, dirname, extname, join, resolve } from "node:path";
 import { writeAudioCutReviews } from "./audio-review.mjs";
 import { trackDeliveryChecks, verifyEditPlan, verifyFcpXml, verifyProjectExport, verifyRender, verifyResolveSnapshot } from "./delivery-checks.mjs";
 import { createEditorialPlan } from "./editor.mjs";
+import { analysisAudioMatches } from "./dialogue-track.mjs";
 import { prepareEditMedia } from "./edit-media.mjs";
 import { createFcpXml } from "./fcpxml.mjs";
 import { buildEditPlan, buildObservations, buildSrt, sourceFrameCount, upgradeEditPlan } from "./plan.mjs";
-import { extractAnalysisAudio, probeMedia, probeVideoTiming } from "./probe.mjs";
+import { extractAnalysisAudio, probeMedia, probeVideoTiming, selectDialogueTrack } from "./probe.mjs";
 import { discoverMusicTrack, renderFinalMedia } from "./render.mjs";
 import { createResolveRequest, executeResolve } from "./resolve-client.mjs";
 import { ensureDir, fileExists, listFiles, parseRational, sha256, slugify, writeJson } from "./runtime.mjs";
@@ -113,22 +114,34 @@ async function saveAnalysis(workspace, job, { transcript, probe, observations, s
   await writeJson(join(workspace.analysisPath, "observations.json"), observations);
 }
 
-async function inspectSourceVideo(workspace, source) {
+async function inspectSourceVideo(workspace, source, sourceProbe) {
   const path = join(workspace.projectPath, source.path);
-  const probe = await probeMedia(path);
-  const timing = await probeVideoTiming(path, probe.video.stream_index);
-  return { sourceProbe: probe, sourceTiming: { ...timing, source_sha256: source.sha256 } };
+  sourceProbe ??= await probeMedia(path);
+  const timing = await probeVideoTiming(path, sourceProbe.video.stream_index);
+  return { sourceProbe, sourceTiming: { ...timing, source_sha256: source.sha256 } };
 }
 
-async function prepareJobMedia(workspace, job, pinned) {
-  const { sourceProbe, sourceTiming } = await inspectSourceVideo(workspace, job.source);
-  const { probe, ...editMedia } = await prepareEditMedia(workspace, job.source, sourceProbe, { timing: sourceTiming, pinned });
+async function prepareJobMedia(workspace, job, { pinned, requestedOrdinal } = {}) {
+  const sourceProbe = await probeMedia(join(workspace.projectPath, job.source.path));
+  job.settings.dialogue_track ??= selectDialogueTrack(sourceProbe.audio_streams, requestedOrdinal);
+  const { sourceTiming } = await inspectSourceVideo(workspace, job.source, sourceProbe);
+  const { probe, ...editMedia } = await prepareEditMedia(workspace, job.source, sourceProbe, {
+    timing: sourceTiming, pinned, dialogueTrack: job.settings.dialogue_track,
+  });
   job.edit_media = editMedia;
   await writeJson(workspace.manifestPath, job);
   return {
     probe: { ...probe, video: { ...probe.video, presentation_duration_s: sourceTiming.duration_s } },
     sourceTiming,
+    sourceProbe,
   };
+}
+
+async function transcribeForJob(workspace, sourcePath, audioPath, options) {
+  const keyterms = await loadTranscriptionKeyterms(sourcePath, options.keyterms);
+  const rawTranscript = await transcribeAudio(audioPath, { provider: options.transcriber, mockPath: options.mockTranscript, keyterms });
+  await writeJson(join(workspace.analysisPath, "transcript.raw.json"), rawTranscript);
+  return normalizeTranscript(rawTranscript);
 }
 
 function validateMode(mode) {
@@ -148,18 +161,15 @@ export async function runEdit(root, options, projectRoot = root) {
   return runJob(workspace, job, async () => {
     await checkpoint(workspace, job, "ingested");
     console.log(`[${job.job_id}] editing ${sourceRef.path}`);
+    const { probe, sourceTiming } = await prepareJobMedia(workspace, job, { requestedOrdinal: options.audioTrack });
     if (settings.render_final && !settings.dry_run && mode === "fcpxml") {
       settings.music_path = await discoverMusicTrack(root, options.music);
     }
-    const { probe, sourceTiming } = await prepareJobMedia(workspace, job);
     const projectSource = join(workspace.projectPath, job.edit_media.path);
     const audioPath = join(workspace.analysisPath, "audio.wav");
     await ensureDir(workspace.analysisPath);
-    await extractAnalysisAudio(projectSource, audioPath);
-    const keyterms = await loadTranscriptionKeyterms(source, options.keyterms);
-    const rawTranscript = await transcribeAudio(audioPath, { provider: options.transcriber, mockPath: options.mockTranscript, keyterms });
-    await writeJson(join(workspace.analysisPath, "transcript.raw.json"), rawTranscript);
-    const transcript = normalizeTranscript(rawTranscript);
+    await extractAnalysisAudio(projectSource, audioPath, job.edit_media.audio_stream_index);
+    const transcript = await transcribeForJob(workspace, source, audioPath, options);
     const analysis = { transcript, probe, observations: buildObservations(transcript, probe), sourceTiming };
     await saveAnalysis(workspace, job, analysis);
     await checkpoint(workspace, job, "analyzed");
@@ -177,17 +187,34 @@ export async function runReplan(root, options) {
   const workspace = jobWorkspace(root, previous.projectSlug);
   const job = newJob(workspace, source, { resolve_mode: "fcpxml", render_final: false, dry_run: false }, previous.jobId);
   return runJob(workspace, job, async () => {
-    const { transcript } = await loadAnalysis(previous);
-    const pinned = previousJob.edit_media
+    const previousTrack = previousJob.settings?.dialogue_track;
+    if (previousTrack) job.settings.dialogue_track = previousTrack;
+    const pinned = previousTrack && previousJob.edit_media
       ? await verifyJobEditMedia(previous, source, previousJob.edit_media).catch(() => null)
       : null;
-    const { probe, sourceTiming } = await prepareJobMedia(workspace, job, pinned);
+    const { probe, sourceTiming, sourceProbe } = await prepareJobMedia(workspace, job, { pinned });
+    await ensureDir(workspace.analysisPath);
+    const savedAudio = join(previous.analysisPath, "audio.wav");
+    const audioPath = join(workspace.analysisPath, "audio.wav");
+    const needsProof = !previousTrack && sourceProbe.audio_streams.length > 1;
+    const hasSavedAudio = await fileExists(savedAudio);
+    const editPath = join(workspace.projectPath, job.edit_media.path);
+    if (needsProof || !hasSavedAudio) await extractAnalysisAudio(editPath, audioPath, job.edit_media.audio_stream_index);
+    else await copyFile(savedAudio, audioPath);
+
+    let transcript;
+    if (needsProof && (!hasSavedAudio || !(await analysisAudioMatches(savedAudio, audioPath)))) {
+      console.log(`[${job.job_id}] saved transcription could not be matched to the selected dialogue track; transcribing the current WAV`);
+      const originalPath = source.original_path || join(workspace.projectPath, source.path);
+      transcript = await transcribeForJob(workspace, originalPath, audioPath, options);
+    } else {
+      ({ transcript } = await loadAnalysis(previous));
+      const savedRaw = join(previous.analysisPath, "transcript.raw.json");
+      if (await fileExists(savedRaw)) await copyFile(savedRaw, join(workspace.analysisPath, "transcript.raw.json"));
+    }
+
     const analysis = { transcript, probe, observations: buildObservations(transcript, probe), sourceTiming };
     await saveAnalysis(workspace, job, analysis);
-    for (const name of ["transcript.raw.json", "audio.wav"]) {
-      const input = join(previous.analysisPath, name);
-      if (await fileExists(input)) await copyFile(input, join(workspace.analysisPath, name));
-    }
     await checkpoint(workspace, job, "analyzed");
     const editorialPlan = await planEditorial(workspace, job, analysis);
     return deliver(root, workspace, job, analysis, editorialPlan);
@@ -218,13 +245,26 @@ export async function runResume(root, options) {
       }
     }
     const analysis = await loadAnalysis(workspace);
-    if (!job.edit_media) {
-      const { sourceTiming } = await inspectSourceVideo(workspace, job.source);
+    if (job.edit_media) {
+      if (job.settings.dialogue_track?.stream_index !== job.edit_media.source_audio_stream_index
+        || analysis.probe.audio.stream_index !== job.edit_media.audio_stream_index) {
+        throw new Error("Could not verify the saved dialogue track. Use replan to check its transcription against the selected track.");
+      }
+      if (analysis.sourceTiming?.source_sha256 !== job.source.sha256) {
+        throw new Error("Could not verify the saved source picture timing. Use replan to rebuild the edit.");
+      }
+    } else {
+      const { sourceTiming, sourceProbe } = await inspectSourceVideo(workspace, job.source);
+      if (!job.settings.dialogue_track && sourceProbe.audio_streams.length > 1) {
+        throw new Error("Could not verify this unfinished legacy edit's dialogue track. Use replan to check its saved transcription.");
+      }
       if (sourceTiming.cadence !== "cfr" || sourceFrameCount(analysis.probe) !== sourceTiming.frame_count
         || analysis.probe.video.fps !== parseRational(sourceTiming.target_rate)) {
         throw new Error("Could not verify this unfinished legacy edit against the original picture. Use replan to rebuild the edit.");
       }
       analysis.sourceTiming = sourceTiming;
+      analysis.probe.audio = sourceProbe.audio;
+      analysis.probe.video.stream_index = sourceProbe.video.stream_index;
     }
     return deliver(root, workspace, job, analysis, await readJson(editorialPath), options.resolve);
   });

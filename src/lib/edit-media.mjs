@@ -2,16 +2,12 @@ import { randomUUID } from "node:crypto";
 import { readFile, rename, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 
+import { movAudioCodec, remuxSelectedDialogue } from "./dialogue-track.mjs";
 import { probeDecodedAudioBounds, probeMedia, probeVideoTiming } from "./probe.mjs";
 import { ensureDir, fileExists, parseRational, run, sha256, writeJson } from "./runtime.mjs";
 import { verifyJobEditMedia } from "./workspace.mjs";
 
 const MOV_TIMESCALE = 120000;
-const MOV_AUDIO_CODECS = new Set([
-  "aac", "alac", "pcm_s16le", "pcm_s16be", "pcm_s24le", "pcm_s24be", "pcm_s32le", "pcm_s32be",
-  "pcm_f32le", "pcm_f32be", "pcm_f64le", "pcm_f64be",
-]);
-
 function frameRateProbe(probe, timing) {
   const fps = parseRational(timing.target_rate);
   return {
@@ -29,6 +25,7 @@ function frameRateProbe(probe, timing) {
 }
 
 function targetFrameCount(timing) {
+  if (timing.cadence === "cfr") return timing.frame_count;
   return Math.max(1, Math.ceil(timing.duration_s * parseRational(timing.target_rate) - 1e-7));
 }
 
@@ -58,7 +55,7 @@ async function encodeEditMedia(input, output, sourceProbe, timing, dialogueTrack
   const audioStreams = dialogueTrack ? [dialogueTrack] : sourceProbe.audio_streams;
   const audioOptions = audioStreams.flatMap((track, ordinal) => [
     `-c:a:${ordinal}`,
-    MOV_AUDIO_CODECS.has(track.codec) ? "copy" : "pcm_s32le",
+    movAudioCodec(track),
   ]);
   await run("ffmpeg", [
     "-v", "error", "-y", "-copyts", "-start_at_zero", ...decoder, "-i", input,
@@ -123,17 +120,32 @@ async function verifyPreparedVideo(path, sourceTiming, sourceProbe, dialogueTrac
 export async function prepareEditMedia(workspace, sourceRef, sourceProbe, options = {}) {
   const input = join(workspace.projectPath, sourceRef.path);
   const timing = options.timing ?? await probeVideoTiming(input, sourceProbe.video.stream_index);
+  const selected = options.dialogueTrack;
+  const dialogueTrack = selected && sourceProbe.audio_streams.find((stream) =>
+    stream.stream_index === selected.stream_index && stream.audio_ordinal === selected.audio_ordinal);
+  if (selected && !dialogueTrack) throw new Error("The original media does not match the saved dialogue track.");
+  const isolateDialogue = dialogueTrack && sourceProbe.audio_streams.length > 1;
+  const dialogueReference = (probe) => dialogueTrack ? {
+    source_audio_stream_index: dialogueTrack.stream_index,
+    audio_stream_index: probe.audio_streams[0].stream_index,
+  } : {};
   if (options.pinned) {
     const pinned = await verifyJobEditMedia(workspace, sourceRef, options.pinned);
     const probe = pinned.kind === "original"
       ? frameRateProbe(sourceProbe, timing)
-      : await verifyPreparedVideo(join(workspace.projectPath, pinned.path), timing, sourceProbe, options.dialogueTrack);
+      : await verifyPreparedVideo(join(workspace.projectPath, pinned.path), timing, sourceProbe, dialogueTrack);
+    const { source_audio_stream_index, audio_stream_index } = dialogueReference(probe);
+    if (dialogueTrack && (isolateDialogue && pinned.kind === "original"
+      || pinned.source_audio_stream_index !== source_audio_stream_index || pinned.audio_stream_index !== audio_stream_index)) {
+      throw new Error("The saved editing media does not match the selected dialogue track.");
+    }
     return { ...pinned, probe };
   }
-  if (timing.cadence === "cfr") {
+  if (timing.cadence === "cfr" && !isolateDialogue) {
+    const probe = frameRateProbe(sourceProbe, timing);
     return {
       path: sourceRef.path, sha256: sourceRef.sha256, source_sha256: sourceRef.sha256,
-      kind: "original", probe: frameRateProbe(sourceProbe, timing),
+      kind: "original", probe, ...dialogueReference(probe),
     };
   }
 
@@ -149,9 +161,15 @@ export async function prepareEditMedia(workspace, sourceRef, sourceProbe, option
   await ensureDir(directory);
   const temporary = join(directory, `.edit.${randomUUID()}.mov`);
   try {
-    await encodeEditMedia(input, temporary, sourceProbe, timing, options.dialogueTrack);
-    const probe = await verifyPreparedVideo(temporary, timing, sourceProbe, options.dialogueTrack);
-    const reference = { path, sha256: await sha256(temporary), source_sha256: sourceRef.sha256, kind: "cfr" };
+    const remuxed = timing.cadence === "cfr" && isolateDialogue && !sourceProbe.video.alpha_mode
+      && await remuxSelectedDialogue(input, temporary, sourceProbe, dialogueTrack);
+    if (!remuxed) await encodeEditMedia(input, temporary, sourceProbe, timing, dialogueTrack);
+    const probe = await verifyPreparedVideo(temporary, timing, sourceProbe, dialogueTrack);
+    const reference = {
+      path, sha256: await sha256(temporary), source_sha256: sourceRef.sha256,
+      kind: timing.cadence === "vfr" ? "cfr" : "selected_audio",
+      ...dialogueReference(probe),
+    };
     await writeJson(receiptPath, reference);
     await rename(temporary, destination);
     return { ...reference, probe: { ...probe, format: { ...probe.format, filename: destination } } };
