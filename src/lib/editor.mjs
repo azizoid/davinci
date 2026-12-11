@@ -1,3 +1,5 @@
+import { pictureDurationSeconds } from "./plan.mjs";
+
 const RESPONSES_URL = "https://api.openai.com/v1/responses";
 
 const EDITOR_SYSTEM_PROMPT = `You are the editorial planner for an autonomous talking-head video editor.
@@ -204,7 +206,7 @@ function validateRanges(plan, durationMs) {
 export async function createEditorialPlan(transcript, observations, probe, providerOverride) {
   const provider = providerOverride || process.env.EDITOR_PROVIDER || "openai";
   const view = buildEditorialView(transcript, observations);
-  const durationMs = Math.ceil(probe.format.duration_s * 1000);
+  const durationMs = Math.ceil(pictureDurationSeconds(probe) * 1000);
   if (provider === "heuristic") {
     return {
       schema_version: "1.0",
@@ -228,7 +230,7 @@ export async function createEditorialPlan(transcript, observations, probe, provi
   }
 
   const prompt = [
-    `Source duration: ${Math.ceil(probe.format.duration_s * 1000)} ms.`,
+    `Source duration: ${durationMs} ms.`,
     `Speaker cadence profile: ${JSON.stringify(observations.cadence || {})}.`,
     "Profile: polished talking-head edit. Preserve this speaker's natural, potentially slower rhythm; remove only clearly excessive pauses, not ordinary gaps between deliberately spoken words.",
     "Avoid many short jump cuts. Select coherent thoughts and preserve complete breaths and enough room at each cut for comfortable speech.",

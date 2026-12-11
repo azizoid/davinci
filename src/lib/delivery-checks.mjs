@@ -29,7 +29,7 @@ export function trackDeliveryChecks(reportPath, jobId) {
   };
 }
 
-export function verifyEditPlan(plan, probe) {
+export function verifyEditPlan(plan, probe, sourceTiming) {
   const rate = plan.timeline_timebase;
   const fps = parseRational(rate);
   const frameLimit = sourceFrameCount(probe);
@@ -39,13 +39,35 @@ export function verifyEditPlan(plan, probe) {
     throw new Error("Edit plan has an invalid source or timeline timebase.");
   }
   if (!Array.isArray(plan.segments) || !plan.segments.length) throw new Error("Edit plan contains no kept footage.");
+  const duration = sourceTiming?.duration_s;
+  const frameTolerance = 1 / fps + 1e-7;
+  if (sourceTiming && (!(duration > 0) || Math.abs(frameLimit / fps - duration) > frameTolerance)) {
+    throw new Error("Editing media picture duration differs from the original presentation by more than one frame.");
+  }
   let timelineFrames = 0;
+  let selectedSeconds = 0;
+  let previousRequestedEnd = 0;
+  let pictureIsContinuous = true;
   let previousEnd = 0;
   for (const segment of plan.segments) {
     const { source_start_frame: start, source_end_frame: end, timeline_start_frame: offset } = segment;
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < previousEnd
       || end <= start || end > frameLimit || offset !== timelineFrames) {
       throw new Error(`Edit plan contains an invalid frame range or timeline offset in ${segment.segment_id}.`);
+    }
+    if (sourceTiming) {
+      const { source_start_ms: requestedStart, source_end_ms: requestedEnd } = segment;
+      const requestedStartSeconds = requestedStart / 1000;
+      const requestedEndSeconds = Math.min(requestedEnd / 1000, duration);
+      if (!Number.isFinite(requestedStart) || !Number.isFinite(requestedEnd) || requestedStart < 0
+        || requestedEnd / 1000 > duration + frameTolerance || requestedEndSeconds <= requestedStartSeconds
+        || Math.abs(start / fps - requestedStartSeconds) > frameTolerance
+        || Math.abs(end / fps - requestedEndSeconds) > frameTolerance) {
+        throw new Error(`The requested picture range in ${segment.segment_id} is not represented within one frame. Use replan to rebuild the edit.`);
+      }
+      if (Math.abs(requestedStartSeconds - previousRequestedEnd) > 1e-7) pictureIsContinuous = false;
+      previousRequestedEnd = requestedEndSeconds;
+      selectedSeconds += requestedEndSeconds - requestedStartSeconds;
     }
     const scale = segment.framing?.scale;
     if (!Number.isFinite(scale) || scale < 1) throw new Error(`Invalid framing in ${segment.segment_id}.`);
@@ -60,7 +82,18 @@ export function verifyEditPlan(plan, probe) {
       throw new Error(`Chapter is outside its planned clip: ${chapter.title}.`);
     }
   }
-  return { frames: timelineFrames, segments: plan.segments.length, frame_rate: fps };
+  const coversWholePicture = Boolean(sourceTiming && pictureIsContinuous && Math.abs(previousRequestedEnd - duration) <= 0.001);
+  if (coversWholePicture && Math.abs(timelineFrames / fps - duration) > frameTolerance) {
+    throw new Error("The keep-all timeline does not cover the original picture within one frame.");
+  }
+  return {
+    frames: timelineFrames,
+    segments: plan.segments.length,
+    frame_rate: fps,
+    ...(sourceTiming ? {
+      original_picture_seconds: duration, selected_picture_seconds: selectedSeconds, covers_whole_picture: coversWholePicture,
+    } : {}),
+  };
 }
 
 // The serializer writes a restricted FCPXML layout. Check the actual file's media URL and clip timing.
@@ -127,12 +160,18 @@ export function verifyResolveSnapshot(result, plan, frameRate) {
   return { segments: plan.segments.length, frame_rate: actualRate };
 }
 
-export async function verifyRender(path, { frames, frame_rate: fps }) {
+export async function verifyRender(path, {
+  frames, frame_rate: fps, original_picture_seconds: sourceDuration, covers_whole_picture: coversWholePicture,
+}) {
   const media = await probeMedia(path);
   const expected = frames / fps;
-  const actual = media.format.duration_s;
-  if (!(actual > 0) || Math.abs(actual - expected) > Math.max(0.1, 2 / fps)) {
+  const actual = sourceDuration ? media.video.duration_s : media.format.duration_s;
+  const tolerance = sourceDuration ? 1 / fps + 1e-7 : Math.max(0.1, 2 / fps);
+  if (!(actual > 0) || Math.abs(actual - expected) > tolerance) {
     throw new Error(`Render duration differs from the saved edit plan (expected ${expected.toFixed(3)}s, found ${actual.toFixed(3)}s).`);
+  }
+  if (coversWholePicture && Math.abs(actual - sourceDuration) > tolerance) {
+    throw new Error("Render does not cover the original picture within one frame.");
   }
   return { duration_seconds: actual, expected_duration_seconds: expected, streams: ["video", "audio"] };
 }

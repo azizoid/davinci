@@ -237,8 +237,13 @@ export function sourceFrameCount(probe) {
   return Math.ceil(duration * probe.video.fps - 1e-7);
 }
 
+export function pictureDurationSeconds(probe) {
+  return probe.video.presentation_duration_s ?? probe.format.duration_s;
+}
+
 export function buildEditPlan(transcript, observations, probe, identifiers, editorialPlan = null) {
-  const durationMs = Math.ceil(probe.format.duration_s * 1000);
+  const pictureSeconds = pictureDurationSeconds(probe);
+  const durationMs = Math.ceil(pictureSeconds * 1000);
   const heuristic = buildRemovalDecisions(observations, durationMs, { allowSpeechCleanup: !editorialPlan });
   const frameSafeHeuristicIntervals = frameAlignIntervals(heuristic.intervals, probe.video.fps);
   let decisions = heuristic.decisions;
@@ -309,6 +314,12 @@ export function buildEditPlan(transcript, observations, probe, identifiers, edit
   let timelineStart = 0;
   for (const range of sourceRanges) {
     const coords = coordinates(range.start_ms, range.end_ms, probe);
+    if (probe.video.presentation_duration_s !== undefined) {
+      const requestedEnd = range.end_ms === durationMs ? pictureSeconds : range.end_ms / 1000;
+      if (requestedEnd > (frameLimit + 1) / probe.video.fps + 1e-7) {
+        throw new Error("The requested source end exceeds the available picture by more than one frame.");
+      }
+    }
     const end = Math.min(coords.end_frame, frameLimit);
     if (end <= coords.start_frame) continue;
     const previous = segments.at(-1);

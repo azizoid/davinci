@@ -46,7 +46,7 @@ export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, pr
     const startSeconds = (segment.source_start_frame / framesPerSecond).toFixed(6);
     const endSeconds = (segment.source_end_frame / framesPerSecond).toFixed(6);
     const videoFilters = [
-      `trim=start=${startSeconds}:end=${endSeconds}`,
+      `trim=start_frame=${segment.source_start_frame}:end_frame=${segment.source_end_frame}`,
       "setpts=PTS-STARTPTS",
     ];
     const scale = segment.framing.scale;
@@ -95,13 +95,13 @@ export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, pr
   argumentsList.push(
     "-filter_complex", filterParts.join(";"),
     "-map", "[vout]", "-map", "[aout]",
-    "-c:v", "libx264", "-preset", "medium", "-crf", "18",
+    "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-r", plan.timeline_timebase,
     "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
     "-metadata", "title=Autonomous AI Edit",
     outputPath,
   );
   await run("ffmpeg", argumentsList);
-  return { output_path: outputPath, music_track: musicPath ? basename(musicPath) : null, treatments: {
+  return { source_path: sourcePath, output_path: outputPath, music_track: musicPath ? basename(musicPath) : null, treatments: {
     dialogue_cleanup: true,
     chapter_cards: chapterFiles.length,
     reframed_segments: segments.filter((segment) => segment.framing.scale !== 1).map((segment) => segment.segment_id),

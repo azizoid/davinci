@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { copyFile, link, readFile, readdir, rm } from "node:fs/promises";
+import { copyFile, link, lstat, readFile, readdir, rm } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
 
 import { ensureDir, isoTimestamp, sha256, writeJson } from "./runtime.mjs";
@@ -68,6 +68,20 @@ export async function verifyJobSource(workspace, source) {
     if (await sha256(join(workspace.projectPath, path)) === source.sha256) return { ...source, path };
   }
   throw missing();
+}
+
+export async function verifyJobEditMedia(workspace, source, editMedia) {
+  const missing = () => new Error(`Could not verify the editing media for job ${workspace.jobId}. Restore the saved editing copy or use replan to create a new revision.`);
+  if (editMedia?.source_sha256 !== source.sha256 || !/^[a-f0-9]{64}$/u.test(editMedia.sha256)) throw missing();
+  if (editMedia.kind === "original") {
+    if (editMedia.path !== source.path || editMedia.sha256 !== source.sha256) throw missing();
+  } else if (editMedia.kind !== "cfr" || !/^media\/[\p{Letter}\p{Number}_-]+\/edit\.mov$/u.test(editMedia.path)) {
+    throw missing();
+  }
+  const path = join(workspace.projectPath, editMedia.path);
+  const file = await lstat(path).catch(() => null);
+  if (!file?.isFile() || await sha256(path) !== editMedia.sha256) throw missing();
+  return editMedia;
 }
 
 export function jobIdentifiers(workspace, source) {

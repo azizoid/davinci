@@ -151,6 +151,7 @@ For a source named `your-video.mov`, these paths are relative to your data folde
 ```text
 projects/your-video/
 |-- raw/your-video.mov
+|-- media/<job-id>/edit.mov           # editing copy for variable-frame-rate recordings
 |-- project.json                      # latest published edit
 |-- edits/<job-id>/
 |   |-- final.mp4                     # when rendering is requested
@@ -167,6 +168,8 @@ projects/your-video/
 ```
 
 The `.work/` directory contains private analysis, plans, and Resolve execution artifacts. Each job records the source copy and its SHA-256. Older jobs can recover the copy by matching their saved checksum. `project.json` points to the latest published edit, and earlier output folders stay available.
+
+For variable-frame-rate recordings, the editor makes a constant-frame-rate ProRes MOV and uses it for the timeline, captions, and preview. It uses the recording's nominal rate when it matches a standard edit rate, otherwise it uses 30 fps. The ProRes copy can take substantially more space than the original. Keep `media/<job-id>/edit.mov` alongside the original for as long as any published timeline references it. Constant-frame-rate recordings can be edited directly from the original.
 
 **Handoff ready** means the FCPXML file's source reference and clip timing passed checks against the saved edit plan. Import it in Resolve to inspect the timeline. Bridge mode verifies the observed audio and video cuts before publishing. Preview and Resolve render checks confirm audio and video streams and compare duration with the plan. Review playback in Resolve or a player for editorial and visual quality.
 
