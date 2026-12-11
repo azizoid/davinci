@@ -3,12 +3,12 @@ import { basename, dirname, extname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
 import { alignedAudioFilter, ANALYSIS_SAMPLE_RATE, AUDIO_ANALYSIS_MANIFEST, createAudioAnalysisManifest, proveLegacyAudioMapping } from "./audio-alignment.mjs";
-import { writeAudioCutReviews } from "./audio-review.mjs";
-import { trackDeliveryChecks, verifyEditPlan, verifyFcpXml, verifyProjectExport, verifyRender, verifyResolveSnapshot } from "./delivery-checks.mjs";
-import { createEditorialPlan } from "./editor.mjs";
+import { measurePauseEvidence, writeAudioCutReviews } from "./audio-review.mjs";
+import { trackDeliveryChecks, verifyEditPlan, verifyFcpXml, verifyProjectExport, verifyRender, verifyResolveSnapshot, verifyReviewCoverage } from "./delivery-checks.mjs";
+import { buildEditorialView, createEditorialPlan } from "./editor.mjs";
 import { prepareEditMedia } from "./edit-media.mjs";
 import { createFcpXml } from "./fcpxml.mjs";
-import { buildEditPlan, buildObservations, buildSrt, upgradeEditPlan } from "./plan.mjs";
+import { buildEditPlan, buildObservations, buildPauseCandidates, buildSrt, upgradeEditPlan } from "./plan.mjs";
 import { extractAnalysisAudio, probeAudioAlignment, probeMedia, probeVideoTiming, selectDialogueTrack } from "./probe.mjs";
 import { discoverMusicTrack, renderFinalMedia } from "./render.mjs";
 import { createResolveRequest, executeResolve } from "./resolve-client.mjs";
@@ -102,10 +102,15 @@ async function describeAnalysisMedia(workspace, job, { probe, sourceTiming }) {
   };
 }
 
-function analysisFromRaw(raw, { probe, alignment, sourceTiming }, manifest) {
+async function buildPauseObservations(workspace, transcript, probe, alignment) {
+  const evidence = await measurePauseEvidence(join(workspace.analysisPath, "audio.wav"), buildPauseCandidates(transcript), alignment);
+  return buildObservations(transcript, probe, evidence);
+}
+
+async function analysisFromRaw(raw, { probe, alignment, sourceTiming }, manifest, workspace) {
   const duration = Math.min(sourceTiming.duration_s, alignment.picture_duration_s);
   const transcript = normalizeTranscript(raw, { origin: manifest.raw_transcript_origin_s, duration });
-  return { transcript, probe, alignment, manifest, sourceTiming, observations: buildObservations(transcript, probe) };
+  return { transcript, probe, alignment, manifest, sourceTiming, observations: await buildPauseObservations(workspace, transcript, probe, manifest) };
 }
 
 async function makeAnalysisManifest(workspace, media, transform, origin) {
@@ -127,7 +132,7 @@ async function loadAnalysis(workspace, media, manifest) {
   if (!isDeepStrictEqual(manifest, await makeAnalysisManifest(workspace, media, transform, origin))) {
     throw new Error("Saved audio analysis manifest or WAV does not match the verified media.");
   }
-  return analysisFromRaw(await readJson(join(path, "transcript.raw.json")), media, manifest);
+  return analysisFromRaw(await readJson(join(path, "transcript.raw.json")), media, manifest, workspace);
 }
 
 async function saveAnalysis(workspace, job, { transcript, probe, observations, sourceTiming, manifest }) {
@@ -150,7 +155,7 @@ async function createAnalysis(workspace, media, options, originalPath) {
   const keyterms = await loadTranscriptionKeyterms(originalPath, options.keyterms);
   const raw = await transcribeAudio(audioPath, { provider: options.transcriber, mockPath: options.mockTranscript, keyterms });
   await writeJson(join(workspace.analysisPath, "transcript.raw.json"), raw);
-  return analysisFromRaw(raw, media, await makeAnalysisManifest(workspace, media, transform, 0));
+  return analysisFromRaw(raw, media, await makeAnalysisManifest(workspace, media, transform, 0), workspace);
 }
 
 async function reuseAnalysis(previous, previousJob, workspace, job, media) {
@@ -181,7 +186,7 @@ async function reuseAnalysis(previous, previousJob, workspace, job, media) {
   );
   const rawPath = join(workspace.analysisPath, "transcript.raw.json");
   await copyFile(join(previous.analysisPath, "transcript.raw.json"), rawPath);
-  return analysisFromRaw(await readJson(rawPath), media, await makeAnalysisManifest(workspace, media, transform, origin));
+  return analysisFromRaw(await readJson(rawPath), media, await makeAnalysisManifest(workspace, media, transform, origin), workspace);
 }
 
 async function inspectSourceVideo(workspace, source, sourceProbe) {
@@ -270,6 +275,20 @@ export async function runReplan(root, options) {
   });
 }
 
+async function checkSavedReviewCoverage(workspace, editorialPlan) {
+  const editPlanPath = join(workspace.planPath, "edit-plan.json");
+  if (!(await fileExists(editPlanPath))) return;
+  const editPlan = await readJson(editPlanPath);
+  const probe = await readJson(join(workspace.analysisPath, "media-probe.json"));
+  const reviewRanges = [...(editPlan.review_ranges || []), ...(editorialPlan.review_ranges || [])];
+  try {
+    verifyReviewCoverage(editPlan, reviewRanges, probe);
+  } catch (error) {
+    const checks = trackDeliveryChecks(join(workspace.jobPath, "validation", "qc-report.json"), workspace.jobId);
+    await checks.check("review_coverage", () => { throw error; });
+  }
+}
+
 export async function runResume(root, options) {
   const workspace = requestedJob(root, options, "resume");
   if (!(await fileExists(workspace.manifestPath))) throw new Error(`No saved job ${workspace.jobId} in project ${workspace.projectSlug}.`);
@@ -277,10 +296,7 @@ export async function runResume(root, options) {
     job.source = await verifyJobSource(workspace, job.source);
     const pinned = job.edit_media ? await verifyJobEditMedia(workspace, job.source, job.edit_media) : null;
     job.settings ??= { resolve_mode: "fcpxml", render_final: false, dry_run: false };
-    if (job.delivery) {
-      if (job.state !== "delivered" && job.state !== "dry_run_complete") await finish(workspace, job);
-      return job.delivery;
-    }
+    if (job.delivery && ["delivered", "dry_run_complete"].includes(job.state)) return job.delivery;
     const editorialPath = join(workspace.planPath, "editorial-plan.json");
     if (!(await fileExists(editorialPath))) {
       throw new Error(`Job ${job.job_id} has no saved editorial plan. Use replan to reuse its saved analysis, or edit again if transcription did not finish.`);
@@ -293,12 +309,18 @@ export async function runResume(root, options) {
         throw new Error("Could not verify the saved editing probe or source picture timing. Use replan to rebuild the edit.");
       }
     }
+    const editorialPlan = await readJson(editorialPath);
+    await checkSavedReviewCoverage(workspace, editorialPlan);
+    if (job.delivery) {
+      await finish(workspace, job);
+      return job.delivery;
+    }
     if (!pinned || !(await fileExists(join(workspace.analysisPath, AUDIO_ANALYSIS_MANIFEST)))) {
       throw new Error(`Job ${job.job_id} has historical analysis without a verified picture clock. Use replan to create a revision with verified alignment.`);
     }
     const prepared = await prepareJobMedia(workspace, job, { pinned });
     const media = await describeAnalysisMedia(workspace, job, prepared);
-    return deliver(root, workspace, job, await loadAnalysis(workspace, media), await readJson(editorialPath), options.resolve);
+    return deliver(root, workspace, job, await loadAnalysis(workspace, media), editorialPlan, options.resolve);
   });
 }
 
@@ -333,13 +355,15 @@ async function deliver(root, workspace, job, { transcript, observations, probe, 
     await writeJson(join(planPath, "edit-decision-list.json"), compiled.decisionList);
   }
   const timing = await checks.check("edit_plan", () => verifyEditPlan(editPlan, probe, sourceTiming));
+  const reviewRanges = [...(editPlan.review_ranges || []), ...(editorialPlan.review_ranges || [])];
+  await checks.check("review_coverage", () => verifyReviewCoverage(editPlan, reviewRanges, probe));
   await writeJson(editPlanPath, editPlan);
-  await writeFile(join(analysisPath, "editorial-view.md"), formatEditorialView(editorialPlan.phrases || []), "utf8");
+  await writeFile(join(analysisPath, "editorial-view.md"), buildEditorialView(transcript, observations).markdown, "utf8");
   const audioPath = join(analysisPath, "audio.wav");
   if (await fileExists(audioPath)) {
     const reviewPath = join(analysisPath, "audio-cut-reviews");
     await ensureDir(reviewPath);
-    await writeAudioCutReviews(audioPath, [...(editorialPlan.remove_ranges || []), ...(editorialPlan.review_ranges || [])], transcript.words, reviewPath, writeJson);
+    await writeAudioCutReviews(audioPath, [...(editorialPlan.remove_ranges || []), ...(editorialPlan.review_ranges || [])], transcript.words, reviewPath, writeJson, transcript.timing_markers);
   }
 
   await ensureDir(join(outputPath, "resolve"));
@@ -449,14 +473,6 @@ function buildWordTimeline(transcript) {
     }),
     timing_markers: transcript.timing_markers || [],
   };
-}
-
-function formatEditorialView(phrases) {
-  return phrases.map((phrase) =>
-    `${phrase.id} [${phrase.start_ms}-${phrase.end_ms}] ${phrase.text}\n  tokens: ${phrase.tokens.map((token) =>
-      `${JSON.stringify(token.text)}@${token.start_ms}-${token.end_ms}ms(dur=${token.duration_ms},gap_before=${token.gap_before_ms ?? "?"},gap_after=${token.gap_after_ms ?? "?"},conf=${token.confidence ?? "?"})`,
-    ).join(" ")}`,
-  ).join("\n") + "\n";
 }
 
 async function loadTranscriptionKeyterms(sourcePath, explicitTerms) {

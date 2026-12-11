@@ -1,24 +1,37 @@
+import { createHash } from "node:crypto";
 import { readFile, writeFile } from "node:fs/promises";
 
 function escapeXml(value) {
   return String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
 }
 
+const PAUSE_WINDOW_MS = 20;
+const PAUSE_ACTIVITY_DBFS = -60;
+const PCM_FULL_SCALE = 32768;
+const PAUSE_ACTIVITY_PEAK = PCM_FULL_SCALE * 10 ** (PAUSE_ACTIVITY_DBFS / 20);
+
 function readPcm16Wav(buffer) {
   if (buffer.toString("ascii", 0, 4) !== "RIFF" || buffer.toString("ascii", 8, 12) !== "WAVE") {
     throw new Error("Audio review requires a PCM WAV file.");
   }
+  const riffEnd = buffer.readUInt32LE(4) + 8;
+  if (riffEnd > buffer.length) throw new Error("Audio review WAV is truncated.");
   let offset = 12;
+  let encoding = 0;
+  let blockAlign = 0;
   let sampleRate = 0;
   let channels = 0;
   let bitsPerSample = 0;
   let dataStart = -1;
   let dataSize = 0;
-  while (offset + 8 <= buffer.length) {
+  while (offset + 8 <= riffEnd) {
     const name = buffer.toString("ascii", offset, offset + 4);
     const size = buffer.readUInt32LE(offset + 4);
     const content = offset + 8;
-    if (name === "fmt ") {
+    if (content + size > riffEnd) throw new Error("Audio review WAV chunk is truncated.");
+    if (name === "fmt " && size >= 16) {
+      encoding = buffer.readUInt16LE(content);
+      blockAlign = buffer.readUInt16LE(content + 12);
       channels = buffer.readUInt16LE(content + 2);
       sampleRate = buffer.readUInt32LE(content + 4);
       bitsPerSample = buffer.readUInt16LE(content + 14);
@@ -29,28 +42,82 @@ function readPcm16Wav(buffer) {
     }
     offset = content + size + (size % 2);
   }
-  if (dataStart < 0 || bitsPerSample !== 16 || channels < 1 || sampleRate < 1) {
+  if (dataStart < 0 || encoding !== 1 || bitsPerSample !== 16 || channels < 1 || sampleRate < 1
+    || blockAlign !== channels * 2 || dataSize % blockAlign !== 0) {
     throw new Error("Audio review supports PCM 16-bit WAV audio only.");
   }
   return { sampleRate, channels, dataStart, dataSize };
 }
 
-function makeWaveformSvg(buffer, format, range, words, index) {
+export async function measurePauseEvidence(audioPath, candidateGaps, alignment) {
+  const unknown = (gap) => ({
+    id: gap.id,
+    start_ms: gap.start_ms,
+    end_ms: gap.end_ms,
+    clock_verified: false,
+    peak_level_dbfs: null,
+    activity_windows: [],
+  });
+  if (!candidateGaps.length) return [];
+  if (alignment?.analysis_origin_s !== 0 || alignment.mapping?.source_time !== "first_displayed_video_frame"
+    || alignment.pcm_format !== "pcm_s16le" || alignment.channels !== 1) {
+    return candidateGaps.map(unknown);
+  }
+  let buffer;
+  let format;
+  try {
+    buffer = await readFile(audioPath);
+    format = readPcm16Wav(buffer);
+  } catch {
+    return candidateGaps.map(unknown);
+  }
+  const sampleCount = format.dataSize / 2;
+  const sampleRate = format.sampleRate;
+  if (format.channels !== 1 || sampleRate !== alignment.sample_rate || sampleCount !== alignment.sample_count
+    || (alignment.wav_sha256 && createHash("sha256").update(buffer).digest("hex") !== alignment.wav_sha256)) {
+    return candidateGaps.map(unknown);
+  }
+
+  const windowSize = Math.max(1, Math.round(sampleRate * PAUSE_WINDOW_MS / 1000));
+  const sampleToMs = (sample) => sample * 1000 / sampleRate;
+  return candidateGaps.map((gap) => {
+    const first = Math.ceil((gap.start_s ?? gap.start_ms / 1000) * sampleRate - 1e-7);
+    const end = Math.ceil((gap.end_s ?? gap.end_ms / 1000) * sampleRate - 1e-7);
+    const evidence = unknown(gap);
+    if (!Number.isSafeInteger(first) || !Number.isSafeInteger(end) || first < 0 || end <= first || end > sampleCount) return evidence;
+    let peak = 0;
+    for (let start = first; start < end; start += windowSize) {
+      const stop = Math.min(start + windowSize, end);
+      let windowPeak = 0;
+      for (let sample = start; sample < stop; sample += 1) {
+        windowPeak = Math.max(windowPeak, Math.abs(buffer.readInt16LE(format.dataStart + sample * 2)));
+      }
+      peak = Math.max(peak, windowPeak);
+      if (windowPeak > PAUSE_ACTIVITY_PEAK) evidence.activity_windows.push({ start_ms: sampleToMs(start), end_ms: sampleToMs(stop) });
+    }
+    evidence.clock_verified = true;
+    evidence.peak_level_dbfs = peak ? 20 * Math.log10(peak / PCM_FULL_SCALE) : null;
+    return evidence;
+  });
+}
+
+function makeWaveformSvg(buffer, format, range, tokens, index) {
   const paddingMs = 1400;
   const startMs = Math.max(0, range.start_ms - paddingMs);
   const endMs = range.end_ms + paddingMs;
   const startFrame = Math.floor((startMs / 1000) * format.sampleRate);
-  const endFrame = Math.min(Math.floor(format.dataSize / (format.channels * 2)), Math.ceil((endMs / 1000) * format.sampleRate));
+  const windowEndFrame = Math.ceil(endMs * format.sampleRate / 1000);
+  const sampleCount = format.dataSize / (format.channels * 2);
   const width = 1600;
   const height = 420;
   const graphTop = 96;
   const graphHeight = 220;
   const centerY = graphTop + graphHeight / 2;
-  const framesPerPixel = Math.max(1, Math.floor((endFrame - startFrame) / width));
+  const sampleAtX = (x) => startFrame + Math.floor((windowEndFrame - startFrame) * x / width);
   const amplitude = [];
   for (let x = 0; x < width; x += 1) {
-    const from = startFrame + x * framesPerPixel;
-    const to = Math.min(endFrame, from + framesPerPixel);
+    const from = sampleAtX(x);
+    const to = Math.min(sampleCount, sampleAtX(x + 1));
     let peak = 0;
     for (let frame = from; frame < to; frame += 1) {
       let mixedSample = 0;
@@ -66,7 +133,7 @@ function makeWaveformSvg(buffer, format, range, words, index) {
     return `M${x} ${centerY - halfHeight}V${centerY + halfHeight}`;
   }).join("");
   const xAt = (ms) => ((ms - startMs) / (endMs - startMs)) * width;
-  const wordLabels = words
+  const wordLabels = tokens
     .filter((word) => word.end_s * 1000 > startMs && word.start_s * 1000 < endMs)
     .map((word) => {
       const x = xAt(word.start_s * 1000);
@@ -83,15 +150,16 @@ function makeWaveformSvg(buffer, format, range, words, index) {
   return `<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}"><rect width="100%" height="100%" fill="#17191e"/><text x="24" y="34" fill="#fff" font-family="sans-serif" font-size="20">Cut review ${String(index + 1).padStart(2, "0")}: ${escapeXml(range.reason)}</text><text x="24" y="62" fill="#adb2ba" font-family="monospace" font-size="14">proposed source removal ${range.start_ms}–${range.end_ms} ms · waveform from source audio</text><rect x="${cutX.toFixed(1)}" y="${graphTop - 18}" width="${cutWidth.toFixed(1)}" height="${graphHeight + 28}" fill="#b63c3c" fill-opacity="0.24"/><path d="${waveform}" fill="none" stroke="#62b6df" stroke-width="1"/>${wordLabels}${ticks}</svg>`;
 }
 
-export async function writeAudioCutReviews(audioPath, ranges, words, outputDirectory, writeJson) {
+export async function writeAudioCutReviews(audioPath, ranges, words, outputDirectory, writeJson, timingMarkers = []) {
   const buffer = await readFile(audioPath);
   const format = readPcm16Wav(buffer);
+  const tokens = [...words, ...timingMarkers.filter((marker) => marker.type === "audio_event")];
   const entries = [];
   for (const [index, range] of ranges.entries()) {
     const filename = `cut-${String(index + 1).padStart(3, "0")}.svg`;
     const windowStartMs = Math.max(0, range.start_ms - 1400);
     const windowEndMs = range.end_ms + 1400;
-    const svg = makeWaveformSvg(buffer, format, range, words, index);
+    const svg = makeWaveformSvg(buffer, format, range, tokens, index);
     await writeFile(`${outputDirectory}/${filename}`, svg, "utf8");
     entries.push({ filename, start_ms: windowStartMs, end_ms: windowEndMs, cut_start_ms: range.start_ms, cut_end_ms: range.end_ms, reason: range.reason });
   }

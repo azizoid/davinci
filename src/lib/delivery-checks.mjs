@@ -1,7 +1,7 @@
 import { readFile, stat } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 
-import { sourceFrameCount } from "./plan.mjs";
+import { sourceFrameCount, sourceRangeToFrames } from "./plan.mjs";
 import { probeMedia } from "./probe.mjs";
 import { parseRational, writeJson } from "./runtime.mjs";
 
@@ -94,6 +94,22 @@ export function verifyEditPlan(plan, probe, sourceTiming) {
       original_picture_seconds: duration, selected_picture_seconds: selectedSeconds, covers_whole_picture: coversWholePicture,
     } : {}),
   };
+}
+
+export function verifyReviewCoverage(plan, reviewRanges, probe) {
+  const uniqueRanges = new Map(reviewRanges.map((range) => [`${range.start_ms}:${range.end_ms}`, range]));
+  for (const range of uniqueRanges.values()) {
+    const { start_frame: start, end_frame: end } = sourceRangeToFrames(range, probe);
+    let nextRequired = start;
+    for (const segment of plan.segments) {
+      if (nextRequired >= end || segment.source_start_frame > nextRequired) break;
+      nextRequired = Math.max(nextRequired, segment.source_end_frame);
+    }
+    if (nextRequired < end) {
+      throw new Error(`Saved edit plan omits review footage at ${range.start_ms}–${range.end_ms} ms (missing source frame ${nextRequired}). Use replan to create a safe revision.`);
+    }
+  }
+  return { review_ranges: uniqueRanges.size };
 }
 
 // The serializer writes a restricted FCPXML layout. Check the actual file's media URL and clip timing.

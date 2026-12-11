@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { buildEditPlan, buildObservations, buildSrt, upgradeEditPlan } from "../src/lib/plan.mjs";
+import { buildEditPlan, buildObservations, buildPauseCandidates, buildSrt, upgradeEditPlan } from "../src/lib/plan.mjs";
 import { createFcpXml } from "../src/lib/fcpxml.mjs";
 import { buildEditorialView, createEditorialPlan } from "../src/lib/editor.mjs";
 import { createResolveRequest } from "../src/lib/resolve-client.mjs";
@@ -22,8 +22,15 @@ const transcript = {
   ],
 };
 
-test("observations mark fillers and long silence", () => {
-  const observations = buildObservations(transcript, probe);
+function verifiedQuietObservations(transcript, mediaProbe = probe) {
+  const measures = buildPauseCandidates(transcript).map((gap) => ({
+    ...gap, clock_verified: true, peak_level_dbfs: null, activity_windows: [],
+  }));
+  return buildObservations(transcript, mediaProbe, measures);
+}
+
+test("observations mark fillers and measured silence", () => {
+  const observations = verifiedQuietObservations(transcript);
   assert.ok(observations.observations.some((item) => item.types.includes("filler")));
   assert.ok(observations.observations.some((item) => item.types.includes("silence")));
 });
@@ -73,7 +80,7 @@ test("a removable uh also removes its preceding search pause", () => {
       { id: "word-3", text: "after", start_s: 1.3, end_s: 1.7, confidence: 0.99 },
     ],
   };
-  const observations = buildObservations(hesitationTranscript, probe);
+  const observations = verifiedQuietObservations(hesitationTranscript);
   const plan = buildEditPlan(hesitationTranscript, observations, probe, {
     jobId: "job-hesitation",
     projectPath: "/workspace/projects/test",
@@ -81,7 +88,7 @@ test("a removable uh also removes its preceding search pause", () => {
     projectName: "AI Edit - hesitation",
   });
   const fillerDecision = plan.decisionList.decisions.find((item) => item.reason_code === "non_semantic_filler");
-  assert.deepEqual(fillerDecision && { start_ms: fillerDecision.start_ms, end_ms: fillerDecision.end_ms }, { start_ms: 400, end_ms: 1200 });
+  assert.deepEqual(fillerDecision && { start_ms: fillerDecision.start_ms, end_ms: fillerDecision.end_ms }, { start_ms: 900, end_ms: 1200 });
 });
 
 test("filler removals expand to complete source frames", () => {
@@ -98,14 +105,14 @@ test("filler removals expand to complete source frames", () => {
       { id: "word-3", text: "after", start_s: 1.2, end_s: 1.7, confidence: 0.99 },
     ],
   };
-  const observations = buildObservations(frameTranscript, frameProbe);
+  const observations = verifiedQuietObservations(frameTranscript, frameProbe);
   const plan = buildEditPlan(frameTranscript, observations, frameProbe, {
     jobId: "job-frame-safe",
     projectPath: "/workspace/projects/test",
     sourcePath: "/workspace/projects/test/raw/source.mov",
     projectName: "AI Edit - frame-safe",
   });
-  assert.equal(plan.editPlan.segments[0].source_end_frame, 12);
+  assert.equal(plan.editPlan.segments[0].source_end_frame, 27);
   assert.equal(plan.editPlan.segments[1].source_start_frame, 34);
 });
 
@@ -173,12 +180,17 @@ test("FCPXML and the bridge use the same saved framing at a fractional rate", ()
 });
 
 test("heuristic editorial provider preserves the source and delegates only safe cleanup", async () => {
-  const observations = buildObservations(transcript, probe);
-  const editorial = await createEditorialPlan(transcript, observations, probe, "heuristic");
+  const quietOutlier = { ...transcript, words: [
+    ...transcript.words.slice(0, 3),
+    { ...transcript.words[3], start_s: 6.1, end_s: 6.5 },
+    { id: "word-5", text: "working.", start_s: 6.8, end_s: 7.2 },
+  ] };
+  const observations = verifiedQuietObservations(quietOutlier);
+  const editorial = await createEditorialPlan(quietOutlier, observations, probe, "heuristic");
   assert.equal(editorial.provider, "heuristic");
   assert.equal(editorial.keep_ranges[0].start_ms, 0);
   assert.equal(editorial.keep_ranges[0].end_ms, 8000);
-  const plan = buildEditPlan(transcript, observations, probe, {
+  const plan = buildEditPlan(quietOutlier, observations, probe, {
     jobId: "job-001",
     projectPath: "/workspace/projects/test",
     sourcePath: "/workspace/projects/test/raw/source.mov",
@@ -186,5 +198,6 @@ test("heuristic editorial provider preserves the source and delegates only safe 
     projectName: "AI Edit - test",
   }, editorial);
   assert.ok(plan.decisionList.editorial);
-  assert.ok(plan.editPlan.segments.length > 1);
+  assert.deepEqual(plan.editPlan.segments.map((clip) => [clip.source_start_frame, clip.source_end_frame]), [[0, 45], [171, 240]]);
+  assert.match(buildSrt(quietOutlier, plan.editPlan, probe), /Today um we[\s\S]*start working\./u);
 });

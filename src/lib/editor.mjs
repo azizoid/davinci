@@ -167,6 +167,24 @@ export function buildEditorialView(transcript, observations) {
     lines.push(`${phrase.id} [${phrase.start_ms}-${phrase.end_ms}]${tags} ${phrase.text}`);
     lines.push(`  tokens: ${phrase.tokens.map((token) => `${JSON.stringify(token.text)}@${token.start_ms}-${token.end_ms}ms(dur=${token.duration_ms},gap_before=${token.gap_before_ms ?? "?"},gap_after=${token.gap_after_ms ?? "?"},conf=${token.confidence ?? "?"},${token.id})`).join(" ")}`);
   }
+  const audioEvidence = observations.observations.filter((observation) => observation.types.includes("audio_event")
+    || (observation.types.includes("pause_candidate")
+      && observation.end_ms - observation.start_ms >= (observations.cadence?.phrase_gap_threshold_ms ?? 1200)));
+  if (audioEvidence.length) lines.push("", "Audio evidence (including gaps between phrases):");
+  for (const item of audioEvidence) {
+    const interval = `${item.id} [${item.start_ms}-${item.end_ms}]`;
+    if (item.types.includes("audio_event")) {
+      lines.push(`${interval} audio event ${JSON.stringify(item.text)}`);
+      continue;
+    }
+    const evidence = item.pause_evidence;
+    const reasons = item.protection_reasons.join(", ") || "verified quiet outlier";
+    const windows = evidence.activity_windows;
+    const activity = windows.length
+      ? `; ${windows.length} audible windows between ${windows[0].start_ms} and ${windows.at(-1).end_ms} ms`
+      : "";
+    lines.push(`${interval} pause candidate (${reasons})${activity}; evidence: ${item.evidence.join(", ")}`);
+  }
   return { phrases, markdown: `${lines.join("\n")}\n` };
 }
 
@@ -233,7 +251,7 @@ export async function createEditorialPlan(transcript, observations, probe, provi
     `Source duration: ${durationMs} ms.`,
     `Speaker cadence profile: ${JSON.stringify(observations.cadence || {})}.`,
     "Profile: polished talking-head edit. Preserve this speaker's natural, potentially slower rhythm; remove only clearly excessive pauses, not ordinary gaps between deliberately spoken words.",
-    "Avoid many short jump cuts. Select coherent thoughts and preserve complete breaths and enough room at each cut for comfortable speech.",
+    "Avoid many short jump cuts. Select coherent thoughts and preserve complete breaths and enough room at each cut for comfortable speech. Preserve reactions in audio event or audible activity evidence. Mark uncertain audio passages with review_ranges.",
     "Inspect every token line when deciding speech cleanup. Spoken spellings and ASR text can be imperfect. Preserve stretched complete words (including emphasized ‘that’), purposeful repetition, and self-correction. A long token is not evidence of a mistake. Cut a mistaken start only when the token sequence and following restart clearly prove it was abandoned; otherwise keep it. Return a precise remove range for each clear abandoned start, and use review_ranges for ambiguity.",
     "Use gap_before_ms and gap_after_ms to see the actual timestamp space around a word. When the previous phrase naturally ends and the next clause works without an optional connector (for example, ‘yesterday, that AI limits…’ → ‘yesterday, AI limits…’), consider removing just that connector if the neighboring gaps make a clean join. Keep a meaningful grammatical word; never cut solely because a gap exists.",
     "Select the strongest complete narrative. Do not shorten it just to meet a duration target.",
