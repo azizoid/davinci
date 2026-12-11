@@ -68,7 +68,7 @@ This file records decisions that constrain future implementation. New decisions 
 ## ID-010: Graceful Degradation For Optional Enhancements
 
 - **Status:** Accepted
-- **Decision:** B-roll, music, and nonessential graphics may be omitted when unavailable or unsafe, while core content, audio, captions, timeline, and render remain required.
+- **Decision:** B-roll, music, captions, and nonessential graphics are optional. A failed subtitle export produces a warning. Core content, audio, timeline, and requested render still require verification.
 - **Rationale:** A polished clean talking-head edit is preferable to a blocked run or an unlicensed asset.
 - **Consequences:** Reports must disclose omitted enhancements and fallback behavior.
 
@@ -103,7 +103,7 @@ This file records decisions that constrain future implementation. New decisions 
 ## ID-015: One-Button Default Profile
 
 - **Status:** Accepted
-- **Decision:** The initial no-brief profile is polished educational: natural but concise pacing, source-appropriate framing, relevant approved B-roll when useful, separate captions by default, and no music by default.
+- **Decision:** The initial no-brief profile is polished educational: natural but concise pacing, source-appropriate framing, relevant approved B-roll when useful, separate captions on request, and no music by default.
 - **Rationale:** The button workflow needs a predictable product outcome without requiring a preference interview.
 - **Consequences:** Exact codec, resolution, loudness, caption typography, crop limits, and B-roll thresholds remain profile configuration details and must be versioned.
 
@@ -152,7 +152,7 @@ This file records decisions that constrain future implementation. New decisions 
 ## ID-022: Minimal Default Delivery
 
 - **Status:** Accepted
-- **Decision:** Default public results contain the final render and captions. Detailed transcript, provenance, operation logs, QC data, and project export remain private unless requested or required by a delivery profile.
+- **Decision:** Default public results contain the final render. Include a subtitle file when requested and verified. Detailed transcript, provenance, operation logs, QC data, and project export remain private unless requested or required by a delivery profile.
 - **Rationale:** Supporting artifacts can expose sensitive speech, local paths, licensing research, or implementation details.
 - **Consequences:** The report must still exist privately, and the Resolve project must remain recoverable through the job reference.
 

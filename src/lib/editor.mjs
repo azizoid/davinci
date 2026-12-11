@@ -1,3 +1,6 @@
+import { pictureDurationSeconds } from "./plan.mjs";
+import { wordMilliseconds } from "./word-safe.mjs";
+
 const RESPONSES_URL = "https://api.openai.com/v1/responses";
 
 const EDITOR_SYSTEM_PROMPT = `You are the editorial planner for an autonomous talking-head video editor.
@@ -23,7 +26,8 @@ Apply these priorities in order:
 
 Do not plan B-roll, music, or generated speech. Plan only source-grounded dialogue selection and chapter timestamps.
 
-Return source ranges using the supplied millisecond timestamps. Ranges must be ordered, non-overlapping, and grounded in the supplied phrase IDs. Keep ranges are the complete source material for the final assembly. Remove ranges explain content omitted from the selected assembly. Speech-level cleanup is your decision; no automatic filler/repetition removal will run after your plan. Use review ranges for ambiguous starts where cutting could change meaning.`;
+Return source ranges using the supplied millisecond timestamps. Ranges must be ordered, non-overlapping, and grounded in the supplied phrase IDs. Keep ranges are the complete source material for the final assembly. Remove ranges explain content omitted from the selected assembly. Speech-level cleanup is your decision; no automatic filler/repetition removal will run after your plan. Use review ranges for ambiguous starts where cutting could change meaning.
+Cite exactly the phrase IDs whose timed tokens overlap each range. For example, a spoken range at 100–400 ms overlapping tokens from phrase-000001 cites ["phrase-000001"]. A pause at 500–900 ms between the last token of phrase-000001 and the first token of phrase-000002 cites ["phrase-000001", "phrase-000002"]. A range entirely before or after speech cites its sole neighboring phrase.`;;
 
 const EDITORIAL_SCHEMA = {
   type: "object",
@@ -130,8 +134,7 @@ export function buildEditorialView(transcript, observations) {
         return {
         id: word.id,
         text: word.text,
-        start_ms: Math.round(word.start_s * 1000),
-        end_ms: Math.max(Math.round(word.start_s * 1000) + 1, Math.round(word.end_s * 1000)),
+        ...wordMilliseconds(word),
         duration_ms: Math.max(1, Math.round((word.end_s - word.start_s) * 1000)),
         gap_before_ms: previousWord
           ? Math.max(0, Math.round((word.start_s - previousWord.end_s) * 1000))
@@ -165,6 +168,24 @@ export function buildEditorialView(transcript, observations) {
     lines.push(`${phrase.id} [${phrase.start_ms}-${phrase.end_ms}]${tags} ${phrase.text}`);
     lines.push(`  tokens: ${phrase.tokens.map((token) => `${JSON.stringify(token.text)}@${token.start_ms}-${token.end_ms}ms(dur=${token.duration_ms},gap_before=${token.gap_before_ms ?? "?"},gap_after=${token.gap_after_ms ?? "?"},conf=${token.confidence ?? "?"},${token.id})`).join(" ")}`);
   }
+  const audioEvidence = observations.observations.filter((observation) => observation.types.includes("audio_event")
+    || (observation.types.includes("pause_candidate")
+      && observation.end_ms - observation.start_ms >= (observations.cadence?.phrase_gap_threshold_ms ?? 1200)));
+  if (audioEvidence.length) lines.push("", "Audio evidence (including gaps between phrases):");
+  for (const item of audioEvidence) {
+    const interval = `${item.id} [${item.start_ms}-${item.end_ms}]`;
+    if (item.types.includes("audio_event")) {
+      lines.push(`${interval} audio event ${JSON.stringify(item.text)}`);
+      continue;
+    }
+    const evidence = item.pause_evidence;
+    const reasons = item.protection_reasons.join(", ") || "verified quiet outlier";
+    const windows = evidence.activity_windows;
+    const activity = windows.length
+      ? `; ${windows.length} audible windows between ${windows[0].start_ms} and ${windows.at(-1).end_ms} ms`
+      : "";
+    lines.push(`${interval} pause candidate (${reasons})${activity}; evidence: ${item.evidence.join(", ")}`);
+  }
   return { phrases, markdown: `${lines.join("\n")}\n` };
 }
 
@@ -179,14 +200,30 @@ function responseText(body) {
   return text.join("\n");
 }
 
-function validateRanges(plan, durationMs) {
+export function validateRanges(plan, durationMs, phrases) {
+  const tokens = phrases.flatMap((phrase) => phrase.tokens.map((token) => ({ ...token, phraseId: phrase.id })));
+  const silentKeepAll = !tokens.length && plan.provider === "heuristic" && plan.keep_ranges?.length === 1
+    && !plan.remove_ranges?.length && !plan.review_ranges?.length;
   for (const key of ["keep_ranges", "remove_ranges", "review_ranges"]) {
+    let previous;
     for (const range of plan[key] || []) {
       if (!Number.isInteger(range.start_ms) || !Number.isInteger(range.end_ms)) {
         throw new Error(`Editorial planner returned non-integer ${key} timestamps.`);
       }
       if (range.start_ms < 0 || range.end_ms <= range.start_ms || range.end_ms > durationMs) {
         throw new Error(`Editorial planner returned an invalid ${key} range: ${JSON.stringify(range)}`);
+      }
+      const evidence = `${key} [${range.start_ms}, ${range.end_ms}) with phrase IDs ${JSON.stringify(range.phrase_ids)}`;
+      if (previous && (range.start_ms < previous.start_ms
+        || (key !== "review_ranges" && range.start_ms < previous.end_ms))) {
+        throw new Error(`Editorial planner returned out-of-order or overlapping ranges: ${evidence}.`);
+      }
+      previous = range;
+      const expected = rangePhraseIds(range, tokens);
+      const hasEvidence = Boolean(expected.size) || (silentKeepAll && range.start_ms === 0 && range.end_ms === durationMs);
+      if (!hasEvidence || !Array.isArray(range.phrase_ids) || new Set(range.phrase_ids).size !== expected.size
+        || range.phrase_ids.some((id) => !expected.has(id))) {
+        throw new Error(`Editorial planner returned invalid phrase evidence for ${evidence}. Expected ${JSON.stringify([...expected])}.`);
       }
     }
   }
@@ -201,12 +238,29 @@ function validateRanges(plan, durationMs) {
   return { ...plan, chapters };
 }
 
+function rangePhraseIds(range, tokens) {
+  const overlapping = new Set();
+  let before;
+  let after;
+  for (const token of tokens) {
+    if (token.end_ms <= range.start_ms) {
+      if (!before || token.end_ms > before.end_ms) before = token;
+    } else if (token.start_ms >= range.end_ms) {
+      if (!after || token.start_ms < after.start_ms) after = token;
+    } else {
+      overlapping.add(token.phraseId);
+    }
+  }
+  if (overlapping.size) return overlapping;
+  return new Set([before, after].filter(Boolean).map(({ phraseId }) => phraseId));
+}
+
 export async function createEditorialPlan(transcript, observations, probe, providerOverride) {
   const provider = providerOverride || process.env.EDITOR_PROVIDER || "openai";
   const view = buildEditorialView(transcript, observations);
-  const durationMs = Math.ceil(probe.format.duration_s * 1000);
+  const durationMs = Math.ceil(pictureDurationSeconds(probe) * 1000);
   if (provider === "heuristic") {
-    return {
+    const plan = {
       schema_version: "1.0",
       provider,
       model: "deterministic-safe-cleanup",
@@ -218,6 +272,7 @@ export async function createEditorialPlan(transcript, observations, probe, provi
       summary: "Heuristic dry-run: retain the full source and apply only safe deterministic cleanup.",
       warnings: ["This is not a content-selection pass."],
     };
+    return validateRanges(plan, durationMs, view.phrases);
   }
   if (provider !== "openai") {
     throw new Error(`Unsupported editorial provider '${provider}'. Use 'openai' for the content planner.`);
@@ -228,10 +283,10 @@ export async function createEditorialPlan(transcript, observations, probe, provi
   }
 
   const prompt = [
-    `Source duration: ${Math.ceil(probe.format.duration_s * 1000)} ms.`,
+    `Source duration: ${durationMs} ms.`,
     `Speaker cadence profile: ${JSON.stringify(observations.cadence || {})}.`,
     "Profile: polished talking-head edit. Preserve this speaker's natural, potentially slower rhythm; remove only clearly excessive pauses, not ordinary gaps between deliberately spoken words.",
-    "Avoid many short jump cuts. Select coherent thoughts and preserve complete breaths and enough room at each cut for comfortable speech.",
+    "Avoid many short jump cuts. Select coherent thoughts and preserve complete breaths and enough room at each cut for comfortable speech. Preserve reactions in audio event or audible activity evidence. Mark uncertain audio passages with review_ranges.",
     "Inspect every token line when deciding speech cleanup. Spoken spellings and ASR text can be imperfect. Preserve stretched complete words (including emphasized ‘that’), purposeful repetition, and self-correction. A long token is not evidence of a mistake. Cut a mistaken start only when the token sequence and following restart clearly prove it was abandoned; otherwise keep it. Return a precise remove range for each clear abandoned start, and use review_ranges for ambiguity.",
     "Use gap_before_ms and gap_after_ms to see the actual timestamp space around a word. When the previous phrase naturally ends and the next clause works without an optional connector (for example, ‘yesterday, that AI limits…’ → ‘yesterday, AI limits…’), consider removing just that connector if the neighboring gaps make a clean join. Keep a meaningful grammatical word; never cut solely because a gap exists.",
     "Select the strongest complete narrative. Do not shorten it just to meet a duration target.",
@@ -281,6 +336,6 @@ export async function createEditorialPlan(transcript, observations, probe, provi
     provider,
     model: process.env.EDITOR_MODEL || "gpt-5.6",
     phrases: view.phrases,
-    ...validateRanges(plan, durationMs),
+    ...validateRanges(plan, durationMs, view.phrases),
   };
 }

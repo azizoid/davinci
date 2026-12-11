@@ -25,3 +25,5 @@ work/jobs/*
 !work/jobs/README.md
 results/*
 !results/README.md
+
+/implementationPlan.*.md

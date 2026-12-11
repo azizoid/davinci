@@ -1,24 +1,37 @@
 import { readFile, stat } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 
-import { sourceFrameCount } from "./plan.mjs";
+import { buildEditPlan, sourceFrameCount, sourceRangeToFrames } from "./plan.mjs";
 import { probeMedia } from "./probe.mjs";
 import { parseRational, writeJson } from "./runtime.mjs";
+import { assertWholeWords, classifySourceWords } from "./word-safe.mjs";
 
-export function trackDeliveryChecks(reportPath, jobId) {
-  const report = { schema_version: "1.0", job_id: jobId, status: "pending", checks: [] };
+export function trackDeliveryChecks(reportPath, jobId, previous) {
+  const priorChecks = previous?.job_id === jobId && Array.isArray(previous.checks) ? previous.checks : [];
+  const report = { schema_version: "1.0", job_id: jobId, status: "pending", checks: [...priorChecks] };
+  const record = (entry) => {
+    const index = report.checks.findIndex(({ name }) => name === entry.name);
+    if (index >= 0) report.checks[index] = entry;
+    else report.checks.push(entry);
+  };
   return {
-    async check(name, verify) {
+    async check(name, verify, { optional = false } = {}) {
       let details;
       try {
         details = await verify();
       } catch (error) {
+        const message = error.message.slice(0, 500);
+        if (optional) {
+          record({ name, status: "warning", message });
+          await writeJson(reportPath, report);
+          return { warning: message };
+        }
         report.status = "failed";
-        report.checks.push({ name, status: "failed", message: error.message.slice(0, 500) });
+        record({ name, status: "failed", message });
         await writeJson(reportPath, report);
         throw error;
       }
-      report.checks.push({ name, status: "passed", ...details });
+      record({ name, status: "passed", ...details });
       await writeJson(reportPath, report);
       return details;
     },
@@ -29,7 +42,7 @@ export function trackDeliveryChecks(reportPath, jobId) {
   };
 }
 
-export function verifyEditPlan(plan, probe) {
+export function verifyEditPlan(plan, probe, sourceTiming, transcript) {
   const rate = plan.timeline_timebase;
   const fps = parseRational(rate);
   const frameLimit = sourceFrameCount(probe);
@@ -39,13 +52,36 @@ export function verifyEditPlan(plan, probe) {
     throw new Error("Edit plan has an invalid source or timeline timebase.");
   }
   if (!Array.isArray(plan.segments) || !plan.segments.length) throw new Error("Edit plan contains no kept footage.");
+  const duration = sourceTiming?.duration_s;
+  const frameTolerance = 1 / fps + 1e-7;
+  if (sourceTiming && (!(duration > 0) || Math.abs(frameLimit / fps - duration) > frameTolerance)) {
+    throw new Error("Editing media picture duration differs from the original presentation by more than one frame.");
+  }
   let timelineFrames = 0;
+  let selectedSeconds = 0;
+  let previousRequestedEnd = 0;
+  let pictureIsContinuous = true;
   let previousEnd = 0;
   for (const segment of plan.segments) {
     const { source_start_frame: start, source_end_frame: end, timeline_start_frame: offset } = segment;
     if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < previousEnd
       || end <= start || end > frameLimit || offset !== timelineFrames) {
       throw new Error(`Edit plan contains an invalid frame range or timeline offset in ${segment.segment_id}.`);
+    }
+    if (sourceTiming) {
+      const { source_start_ms: requestedStart, source_end_ms: requestedEnd } = segment;
+      const requestedStartSeconds = requestedStart / 1000;
+      const requestedEndSeconds = Math.min(requestedEnd / 1000, duration);
+      // Allow millisecond serialization to round outward; exact frame checks still enforce the one-frame limit.
+      if (!Number.isFinite(requestedStart) || !Number.isFinite(requestedEnd) || requestedStart < 0
+        || requestedEnd / 1000 > duration + frameTolerance + 0.0005 || requestedEndSeconds <= requestedStartSeconds
+        || Math.abs(start / fps - requestedStartSeconds) > frameTolerance
+        || Math.abs(end / fps - requestedEndSeconds) > frameTolerance) {
+        throw new Error(`The requested picture range in ${segment.segment_id} is not represented within one frame. Use replan to rebuild the edit.`);
+      }
+      if (Math.abs(requestedStartSeconds - previousRequestedEnd) > 1e-7) pictureIsContinuous = false;
+      previousRequestedEnd = requestedEndSeconds;
+      selectedSeconds += requestedEndSeconds - requestedStartSeconds;
     }
     const scale = segment.framing?.scale;
     if (!Number.isFinite(scale) || scale < 1) throw new Error(`Invalid framing in ${segment.segment_id}.`);
@@ -60,7 +96,125 @@ export function verifyEditPlan(plan, probe) {
       throw new Error(`Chapter is outside its planned clip: ${chapter.title}.`);
     }
   }
-  return { frames: timelineFrames, segments: plan.segments.length, frame_rate: fps };
+  if (transcript) assertWholeWords(classifySourceWords(transcript, plan, probe));
+  const coversWholePicture = Boolean(sourceTiming && pictureIsContinuous && Math.abs(previousRequestedEnd - duration) <= 0.001);
+  if (coversWholePicture && Math.abs(timelineFrames / fps - duration) > frameTolerance) {
+    throw new Error("The keep-all timeline does not cover the original picture within one frame.");
+  }
+  return {
+    frames: timelineFrames,
+    segments: plan.segments.length,
+    frame_rate: fps,
+    ...(sourceTiming ? {
+      original_picture_seconds: duration, selected_picture_seconds: selectedSeconds, covers_whole_picture: coversWholePicture,
+    } : {}),
+  };
+}
+
+function firstMissingSourceFrame(segments, start, end) {
+  let nextRequired = start;
+  for (const segment of segments) {
+    if (nextRequired >= end || segment.source_start_frame > nextRequired) break;
+    nextRequired = Math.max(nextRequired, segment.source_end_frame);
+  }
+  return nextRequired < end ? nextRequired : null;
+}
+
+export function verifyReviewCoverage(plan, reviewRanges, probe) {
+  const uniqueRanges = new Map(reviewRanges.map((range) => [`${range.start_ms}:${range.end_ms}`, range]));
+  for (const range of uniqueRanges.values()) {
+    const { start_frame: start, end_frame: end } = sourceRangeToFrames(range, probe);
+    const missing = firstMissingSourceFrame(plan.segments, start, end);
+    if (missing !== null) {
+      throw new Error(`Saved edit plan omits review footage at ${range.start_ms}–${range.end_ms} ms (missing source frame ${missing}). Use replan to create a safe revision.`);
+    }
+  }
+  return { review_ranges: uniqueRanges.size };
+}
+
+export function verifySavedPauseProtection(plan, { transcript, observations, probe }, editorial) {
+  const protectedPauses = observations.observations.filter((item) =>
+    item.types.includes("pause_candidate") && item.protection_reasons?.length);
+  let expectedSegments;
+  for (const pause of protectedPauses) {
+    const { start_frame: first, end_frame: last } = sourceRangeToFrames(pause, probe);
+    if (firstMissingSourceFrame(plan.segments, first, last) === null) continue;
+    // A cut in this pause can still be valid if the saved editorial choices authorize it.
+    expectedSegments ??= buildEditPlan(transcript, observations, probe, { jobId: plan.plan_id }, editorial).editPlan.segments;
+    for (const expected of expectedSegments) {
+      const start = Math.max(first, expected.source_start_frame);
+      const end = Math.min(last, expected.source_end_frame);
+      if (start >= end) continue;
+      const missing = firstMissingSourceFrame(plan.segments, start, end);
+      if (missing !== null) {
+        throw new Error(`Saved edit plan removes a protected pause at ${pause.start_ms}–${pause.end_ms} ms (missing source frame ${missing}). Use replan to create a safe revision.`);
+      }
+    }
+  }
+  return { protected_pauses: protectedPauses.length };
+}
+
+function srtTimeMs(timestamp) {
+  const match = timestamp?.match(/^(\d{2,}):([0-5]\d):([0-5]\d),(\d{3})$/u);
+  if (!match) return NaN;
+  const [hours, minutes, seconds, millis] = match.slice(1).map(Number);
+  return ((hours * 60 + minutes) * 60 + seconds) * 1000 + millis;
+}
+
+export async function verifyCaptions(srtPath, transcript, editPlan, probe) {
+  const classified = classifySourceWords(transcript, editPlan, probe);
+  assertWholeWords(classified);
+  const retained = classified.filter(({ status }) => status === "kept");
+  const content = (await readFile(srtPath, "utf8")).replaceAll("\r\n", "\n").trim();
+  const cues = content ? content.split(/\n(?:[ \t]*\n)+/u) : [];
+  const fps = parseRational(editPlan.timeline_timebase || probe.video.fps_expression) || probe.video.fps;
+  const frameMs = 1000 / fps;
+  const final = editPlan.segments.at(-1);
+  const outputFrames = final ? final.timeline_start_frame + final.source_end_frame - final.source_start_frame : 0;
+  const durationMs = Math.round(outputFrames * frameMs);
+  // SRT uses whole milliseconds, so include the rounding of one frame's duration.
+  const toleranceMs = Math.ceil(frameMs);
+  let previousEnd = 0;
+  let wordIndex = 0;
+  for (const [cueIndex, cue] of cues.entries()) {
+    const [number, timing, ...lines] = cue.split("\n");
+    const [startTime, endTime, ...extraTimes] = timing?.trim().split(/\s+-->\s+/u) || [];
+    const start = srtTimeMs(startTime);
+    const end = srtTimeMs(endTime);
+    if (number.trim() !== String(cueIndex + 1) || extraTimes.length || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)
+      || start < previousEnd || end <= start || end > durationMs) {
+      throw new Error(`Caption cue ${cueIndex + 1} has invalid time or ordering.`);
+    }
+    previousEnd = end;
+
+    const text = lines.join(" ").trim();
+    if (!text) throw new Error(`Caption cue ${cueIndex + 1} has no text.`);
+    const terms = text.split(/\s+/u);
+    const first = retained[wordIndex];
+    let last;
+    let latestEndFrame = 0;
+    let termIndex = 0;
+    while (termIndex < terms.length) {
+      const match = retained[wordIndex];
+      if (!match) throw new Error(`Caption cue ${cueIndex + 1} contains unexpected text: ${terms[termIndex]}.`);
+      const expected = match.word.text.trim().split(/\s+/u);
+      if (expected.some((term, offset) => term !== terms[termIndex + offset])) {
+        throw new Error(`Caption cue ${cueIndex + 1} differs from source word ${match.word.id} (${match.word.text}).`);
+      }
+      last = match;
+      latestEndFrame = Math.max(latestEndFrame, match.end_frame);
+      wordIndex++;
+      termIndex += expected.length;
+    }
+    if (Math.abs(start - Math.round(first.start_frame * frameMs)) > toleranceMs
+      || Math.abs(end - Math.round(latestEndFrame * frameMs)) > toleranceMs) {
+      throw new Error(`Caption cue ${cueIndex + 1} times differ from source words ${first.word.id}–${last.word.id}.`);
+    }
+  }
+  if (wordIndex < retained.length) {
+    throw new Error(`Caption file ends before retained source word ${retained[wordIndex].word.id}.`);
+  }
+  return { words: retained.length, cues: cues.length };
 }
 
 // The serializer writes a restricted FCPXML layout. Check the actual file's media URL and clip timing.
@@ -127,12 +281,18 @@ export function verifyResolveSnapshot(result, plan, frameRate) {
   return { segments: plan.segments.length, frame_rate: actualRate };
 }
 
-export async function verifyRender(path, { frames, frame_rate: fps }) {
+export async function verifyRender(path, {
+  frames, frame_rate: fps, original_picture_seconds: sourceDuration, covers_whole_picture: coversWholePicture,
+}) {
   const media = await probeMedia(path);
   const expected = frames / fps;
-  const actual = media.format.duration_s;
-  if (!(actual > 0) || Math.abs(actual - expected) > Math.max(0.1, 2 / fps)) {
+  const actual = sourceDuration ? media.video.duration_s : media.format.duration_s;
+  const tolerance = sourceDuration ? 1 / fps + 1e-7 : Math.max(0.1, 2 / fps);
+  if (!(actual > 0) || Math.abs(actual - expected) > tolerance) {
     throw new Error(`Render duration differs from the saved edit plan (expected ${expected.toFixed(3)}s, found ${actual.toFixed(3)}s).`);
+  }
+  if (coversWholePicture && Math.abs(actual - sourceDuration) > tolerance) {
+    throw new Error("Render does not cover the original picture within one frame.");
   }
   return { duration_seconds: actual, expected_duration_seconds: expected, streams: ["video", "audio"] };
 }

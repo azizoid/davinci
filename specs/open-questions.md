@@ -27,8 +27,8 @@ These questions are intentionally unresolved. They should be answered before or 
 - What are the master container, video codec, audio codec, chroma subsampling, bit depth, and bitrate or quality settings?
 - What default resolution and frame-rate policy should apply when source properties differ from delivery requirements?
 - What integrated loudness and true-peak targets apply to each delivery profile?
-- Are portable captions required as SRT only, or should WebVTT and Resolve-native caption tracks also be delivered?
-- Are burned-in captions enabled by default, and what typography and safe-area rules apply?
+- Should optional subtitle export support WebVTT or Resolve-native tracks in addition to SRT?
+- If burned-in captions are requested, what typography and safe-area rules apply?
 - Is a portable Resolve project export always required, and which format is reliable for the supported Resolve version?
 
 ## Autonomy And Review

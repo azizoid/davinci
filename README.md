@@ -2,7 +2,7 @@
 
 Drop your recording into **Videos**, then open the project in Codex and say **“Edit this video.”** [Start here for the first edit](START-HERE.md).
 
-The editor runs through Docker and produces an editable FCPXML timeline for DaVinci Resolve, with captions and chapters. You can also request an MP4 preview.
+The editor runs through Docker and produces an editable FCPXML timeline for DaVinci Resolve, with chapters. Add `--captions` for a separate SRT file or `--render-final` for an MP4 preview.
 
 ## First E2E Slice
 
@@ -15,7 +15,7 @@ The current implementation performs:
 5. Structured content selection for hook, context, main points, redundancy, tangents, and conclusion.
 6. Safe filler, repetition, and pause cleanup within selected content.
 7. A saved frame-aware edit plan that drives the FCPXML, optional preview, and Resolve bridge.
-8. Speaker-paced cut timing, AI chapter data, captions, and private execution artifacts.
+8. Speaker-paced cut timing, AI chapter data, optional captions, and private execution artifacts.
 
 The editorial planner uses a hosted text model. Only transcript text, timestamps, and observations are sent to it; the raw video stays local.
 
@@ -110,6 +110,14 @@ For a specific source:
 docker compose run --rm editor edit --source /workspace/Videos/your-video.mov
 ```
 
+For recordings with multiple audio tracks, the editor uses the first track marked as default, or the first audio track if no track is marked default. Choose a different track using its zero-based audio ordinal. In a two-track recording, pass `--audio-track 0` for the first audio track or `--audio-track 1` for the second.
+
+```sh
+docker compose run --rm editor edit --source /workspace/Videos/your-video.mov --audio-track 1
+```
+
+The analysis WAV uses the selected dialogue track. The editable timeline and preview use its full-quality copy in `projects/<video-slug>/media/<job-id>/edit.mov`. Keep that file with the project so Resolve can reopen the timeline. Run a fresh `edit` to change the track.
+
 The result is written to `projects/<video-slug>/edits/<job-id>/resolve/timeline.fcpxml` under the data folder. The command prints the job ID and the host path.
 
 If planning stops after saving `plan/editorial-plan.json`, resume that job without retranscribing or calling the planner again:
@@ -118,7 +126,9 @@ If planning stops after saving `plan/editorial-plan.json`, resume that job witho
 docker compose run --rm editor resume --project <video-slug> --job <job-id>
 ```
 
-Resume uses that job's saved delivery mode and render settings. It prints the existing output paths for a completed job. Use `replan --project <video-slug> --job <job-id>` to make a new FCPXML revision from saved transcription.
+Subtitles are optional. If a requested SRT fails validation, the editor delivers the timeline and records a warning in `delivery.json`. Word boundaries are checked on every edit. New revisions inherit the caption setting, and `replan --captions` enables it for a revision.
+
+Resume uses the job's saved delivery settings. It prints the existing output paths for a completed job. Use `replan --project <video-slug> --job <job-id>` to make a new FCPXML revision with the recorded track and cached transcription. For older jobs with multiple audio tracks, replan checks that the saved analysis WAV matches the current selection before reusing its transcription.
 
 ### Optional Studio Bridge
 
@@ -151,10 +161,11 @@ For a source named `your-video.mov`, these paths are relative to your data folde
 ```text
 projects/your-video/
 |-- raw/your-video.mov
+|-- media/<job-id>/edit.mov           # editing copy for variable-rate or multitrack recordings
 |-- project.json                      # latest published edit
 |-- edits/<job-id>/
 |   |-- final.mp4                     # when rendering is requested
-|   |-- captions.srt
+|   |-- captions.srt                  # when --captions is requested and export succeeds
 |   |-- chapters.json
 |   |-- delivery.json                 # output inventory and status
 |   |-- assets/chapter-*.txt
@@ -167,6 +178,8 @@ projects/your-video/
 ```
 
 The `.work/` directory contains private analysis, plans, and Resolve execution artifacts. Each job records the source copy and its SHA-256. Older jobs can recover the copy by matching their saved checksum. `project.json` points to the latest published edit, and earlier output folders stay available.
+
+For variable-frame-rate recordings, the editor makes a constant-frame-rate ProRes MOV and uses it for the timeline, captions, and preview. It uses the recording's nominal rate when it matches a standard edit rate, otherwise it uses 30 fps. The ProRes copy can take substantially more space than the original. Keep `media/<job-id>/edit.mov` alongside the original for as long as any published timeline references it. Constant-frame-rate recordings with a single audio track can be edited directly from the original.
 
 **Handoff ready** means the FCPXML file's source reference and clip timing passed checks against the saved edit plan. Import it in Resolve to inspect the timeline. Bridge mode verifies the observed audio and video cuts before publishing. Preview and Resolve render checks confirm audio and video streams and compare duration with the plan. Review playback in Resolve or a player for editorial and visual quality.
 

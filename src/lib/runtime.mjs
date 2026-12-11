@@ -37,15 +37,19 @@ export async function ensureDir(directory) {
   await mkdir(directory, { recursive: true });
 }
 
-export async function writeJson(filePath, value) {
+export async function writeText(filePath, value) {
   await ensureDir(dirname(filePath));
   const temporaryPath = `${filePath}.${randomUUID()}.tmp`;
   try {
-    await writeFile(temporaryPath, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+    await writeFile(temporaryPath, value, "utf8");
     await rename(temporaryPath, filePath);
   } finally {
     await rm(temporaryPath, { force: true });
   }
+}
+
+export async function writeJson(filePath, value) {
+  return writeText(filePath, `${JSON.stringify(value, null, 2)}\n`);
 }
 
 export async function run(command, args, options = {}) {
