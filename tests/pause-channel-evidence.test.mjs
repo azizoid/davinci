@@ -18,7 +18,7 @@ const transcript = normalizeTranscript({ words: [
   { type: "word", text: "After.", start: 6, end: 7 },
 ] });
 
-async function fixture(t, { signal = true, selectedOrdinal = 0, delayed = false, channels = 2, channelSignals } = {}) {
+async function fixture(t, { signal = true, selectedOrdinal = 0, delayed = false, channels = 2, sampleRate = 16000, channelSignals } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "pause-channels-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const editPath = join(directory, "source.mov");
@@ -30,7 +30,7 @@ async function fixture(t, { signal = true, selectedOrdinal = 0, delayed = false,
     await run("ffmpeg", [
       "-v", "error", "-f", "lavfi", "-i", "color=size=160x90:rate=25:duration=8",
       ...(delayed ? ["-itsoffset", "1"] : []),
-      "-f", "lavfi", "-i", `aevalsrc='${expressions}':s=16000:d=7:c=${channels === 2 ? "stereo" : "5.1"}`,
+      "-f", "lavfi", "-i", `aevalsrc='${expressions}':s=${sampleRate}:d=7:c=${{ 1: "mono", 2: "stereo", 6: "5.1" }[channels]}`,
       "-f", "lavfi", "-i", "anullsrc=r=16000:cl=stereo:d=8",
       "-map", "0:v", "-map", "1:a", "-map", "2:a",
       "-c:v", "libx264", "-threads", "1", "-c:a", "pcm_s16le", editPath,
@@ -61,7 +61,8 @@ async function observe(t, options) {
 test("keeps opposite-phase stereo reactions cancelled in the transcription WAV", async (t) => {
   const data = await observe(t);
   if (!data) return;
-  const [mono] = await measurePauseEvidence(data.audioPath, buildPauseCandidates(transcript), data.manifest, { probe: { audio: { channels: 1 } } });
+  const [mono] = await measurePauseEvidence(data.audioPath, buildPauseCandidates(transcript), data.manifest, { probe: { audio: { channels: 1, sample_rate: data.manifest.sample_rate } } });
+  assert.equal(mono.clock_verified, true);
   assert.equal(mono.peak_level_dbfs, null, "fixture must cancel in mono");
   const gap = data.observations.observations.find((item) => item.types.includes("pause_candidate"));
   assert.equal(gap.pause_evidence.clock_verified, true);
@@ -96,6 +97,22 @@ test("keeps opposite-phase stereo reactions cancelled in the transcription WAV",
   const gapFrames = editPlan.segments.reduce((count, segment) => count + Math.max(0,
     Math.min(150, segment.source_end_frame) - Math.max(25, segment.source_start_frame)), 0);
   assert.equal(gapFrames, 125);
+});
+
+test("keeps a 10 kHz reaction lost in the 16 kHz transcription WAV", async (t) => {
+  const data = await observe(t, { channels: 1, sampleRate: 48000, channelSignals: [
+    "0.45*sin(2*PI*10000*t)*pow(sin(PI*(t-2)/2),2)*between(t,2,4)",
+  ] });
+  if (!data) return;
+  assert.equal(data.manifest.sample_rate, 16000);
+  const { stderr } = await run("ffmpeg", ["-i", data.audioPath, "-af", "volumedetect", "-f", "null", "-"]);
+  const wavPeak = /max_volume: (-?[\d.]+) dB/u.exec(stderr);
+  assert.ok(wavPeak && Number(wavPeak[1]) < -60, "the transcription WAV must suppress the 10 kHz signal");
+  const gap = data.observations.observations.find((item) => item.types.includes("pause_candidate"));
+  assert.equal(gap.pause_evidence.clock_verified, true);
+  assert.ok(Math.abs(gap.pause_evidence.peak_level_dbfs + 6.94) < 0.1);
+  assert.deepEqual(gap.protection_reasons, ["audible_activity"]);
+  assert.deepEqual(data.result.removedIntervals, []);
 });
 
 test("keeps a full-scale click on the last surround channel and preserves the transcription WAV", async (t) => {

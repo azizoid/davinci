@@ -129,8 +129,11 @@ export async function prepareEditMedia(workspace, sourceRef, sourceProbe, option
     source_audio_stream_index: dialogueTrack.stream_index,
     audio_stream_index: probe.audio_streams[0].stream_index,
   } : {};
-  if (options.pinned) {
-    const pinned = await verifyJobEditMedia(workspace, sourceRef, options.pinned);
+  const pinned = options.verifiedEditMedia ?? (options.pinned && await verifyJobEditMedia(workspace, sourceRef, options.pinned));
+  if (pinned) {
+    if (timing.cadence === "vfr" && pinned.kind !== "cfr") {
+      throw new Error("The media needs a constant frame rate editing copy. Use replan to rebuild the edit.");
+    }
     const probe = pinned.kind === "original"
       ? frameRateProbe(sourceProbe, timing)
       : await verifyPreparedVideo(join(workspace.projectPath, pinned.path), timing, sourceProbe, dialogueTrack);

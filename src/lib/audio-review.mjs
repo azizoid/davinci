@@ -57,15 +57,17 @@ function readPcm16Wav(buffer) {
   return { sampleRate, channels, dataStart, dataSize };
 }
 
-async function readChannelPeaks(media, manifest, output) {
-  const { alignment, probe, editPath } = media;
-  if (!alignment || !Number.isInteger(alignment.audio_stream_index) || alignment.audio_stream_index < 0
-    || probe.audio.stream_index !== alignment.audio_stream_index
-    || probe.video?.stream_index !== alignment.video_stream_index
-    || ["video_stream_index", "audio_stream_index", "video_start", "audio_start", "picture_duration"]
-      .some((key) => manifest[key] == null || !isDeepStrictEqual(manifest[key], alignment[key]))) return false;
-  const transform = alignedAudioFilter(alignment, manifest.sample_rate);
-  if (transform.sample_count !== manifest.sample_count) return false;
+function matchesAnalysisClock({ alignment, probe }, manifest) {
+  return alignment && Number.isInteger(alignment.audio_stream_index) && alignment.audio_stream_index >= 0
+    && alignment.audio_stream_index === probe.audio.stream_index
+    && alignment.video_stream_index === probe.video?.stream_index
+    && alignment.audio_sample_rate === probe.audio.sample_rate
+    && ["video_stream_index", "audio_stream_index", "video_start", "audio_start", "picture_duration"]
+      .every((key) => manifest[key] != null && isDeepStrictEqual(manifest[key], alignment[key]))
+    && alignedAudioFilter(alignment, manifest.sample_rate).sample_count === manifest.sample_count;
+}
+
+async function scanTrackSamples({ alignment, probe, editPath }, transform, visit) {
   const child = spawn("ffmpeg", [
     "-nostdin", "-v", "error", "-xerror", "-copyts", "-i", editPath, "-map", `0:${alignment.audio_stream_index}`,
     "-vn", "-af", transform.filter, "-c:a", "pcm_s16le", "-f", "s16le", "pipe:1",
@@ -73,83 +75,99 @@ async function readChannelPeaks(media, manifest, output) {
   const completed = once(child, "close").then(([code]) => code === 0, () => false);
   const frameBytes = 2 * probe.audio.channels;
   let tail = Buffer.alloc(0);
-  let written = 0;
+  let frames = 0;
   try {
     for await (const chunk of child.stdout) {
       const pcm = tail.length ? Buffer.concat([tail, chunk]) : chunk;
       const end = pcm.length - pcm.length % frameBytes;
-      if (written + end / frameBytes * 2 > output.length) return false;
-      for (let frame = 0; frame < end; frame += frameBytes) {
-        let peak = 0;
-        for (let pos = frame; pos < frame + frameBytes; pos += 2) {
-          peak = Math.max(peak, Math.abs(pcm.readInt16LE(pos)));
-        }
-        // The negative magnitude also represents the full-scale sample -32768.
-        output.writeInt16LE(-peak, written);
-        written += 2;
-      }
+      const count = end / frameBytes;
+      if (frames + count > transform.sample_count) return false;
+      visit(pcm.subarray(0, end), frames);
+      frames += count;
       tail = pcm.subarray(end);
     }
-    return tail.length === 0 && written === output.length && await completed;
+    return tail.length === 0 && frames === transform.sample_count && await completed;
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill();
     await completed;
   }
 }
 
-export async function measurePauseEvidence(audioPath, candidateGaps, alignment, media) {
-  const unknown = (gap) => ({
-    id: gap.id,
-    start_ms: gap.start_ms,
-    end_ms: gap.end_ms,
-    clock_verified: false,
-    peak_level_dbfs: null,
-    activity_windows: [],
+function pauseMeasurements(gaps, rate, count, channels) {
+  const windowSize = Math.max(1, Math.round(rate * PAUSE_WINDOW_MS / 1000));
+  const measurements = gaps.map((gap) => {
+    const first = Math.ceil((gap.start_s ?? gap.start_ms / 1000) * rate - 1e-7);
+    const end = Math.ceil((gap.end_s ?? gap.end_ms / 1000) * rate - 1e-7);
+    const valid = Number.isSafeInteger(first) && Number.isSafeInteger(end) && first >= 0 && end <= count && end > first;
+    return { first, end, peaks: valid ? new Uint16Array(Math.ceil((end - first) / windowSize)) : null };
   });
-  if (!candidateGaps.length) return [];
-  if (alignment?.analysis_origin_s !== 0 || alignment.mapping?.source_time !== "first_displayed_video_frame"
-    || alignment.pcm_format !== "pcm_s16le" || alignment.channels !== 1
-    || !Number.isInteger(media?.probe?.audio?.channels) || media.probe.audio.channels < 1) {
-    return candidateGaps.map(unknown);
-  }
-  let pcm;
-  const sampleCount = alignment.sample_count;
-  const sampleRate = alignment.sample_rate;
+  const ordered = measurements.filter((gap) => gap.peaks).sort((a, b) => a.first - b.first);
+  let next = 0;
+  const visit = (pcm, firstFrame) => {
+    const frameBytes = channels * 2;
+    const endFrame = firstFrame + pcm.length / frameBytes;
+    while (next < ordered.length && ordered[next].end <= firstFrame) next++;
+    for (let i = next; i < ordered.length && ordered[i].first < endFrame; i++) {
+      const { first, end, peaks } = ordered[i];
+      let start = Math.max(firstFrame, first);
+      const stop = Math.min(endFrame, end);
+      while (start < stop) {
+        const window = Math.floor((start - first) / windowSize);
+        const limit = Math.min(first + (window + 1) * windowSize, stop);
+        let peak = peaks[window];
+        for (let pos = (start - firstFrame) * frameBytes; pos < (limit - firstFrame) * frameBytes; pos += 2) {
+          peak = Math.max(peak, Math.abs(pcm.readInt16LE(pos)));
+        }
+        peaks[window] = peak;
+        start = limit;
+      }
+    }
+  };
+  const finish = (evidence) => measurements.map(({ first, end, peaks }, index) => {
+    const result = evidence[index];
+    if (!peaks) return result;
+    let peak = 0;
+    for (const [window, value] of peaks.entries()) {
+      peak = Math.max(value, peak);
+      if (value <= PAUSE_ACTIVITY_PEAK) continue;
+      const start = first + window * windowSize;
+      result.activity_windows.push({ start_ms: start * 1000 / rate, end_ms: Math.min(start + windowSize, end) * 1000 / rate });
+    }
+    result.clock_verified = true;
+    result.peak_level_dbfs = peak ? 20 * Math.log10(peak / PCM_FULL_SCALE) : null;
+    return result;
+  });
+  return { visit, finish };
+}
+
+export async function measurePauseEvidence(audioPath, candidateGaps, manifest, media) {
+  const evidence = candidateGaps.map(({ id, start_ms, end_ms }) => ({
+    id, start_ms, end_ms, clock_verified: false, peak_level_dbfs: null, activity_windows: [],
+  }));
+  const { channels, sample_rate: rate } = media?.probe?.audio ?? {};
+  if (!candidateGaps.length || manifest?.analysis_origin_s !== 0 || manifest.mapping?.source_time !== "first_displayed_video_frame"
+    || manifest.pcm_format !== "pcm_s16le" || manifest.channels !== 1
+    || !Number.isSafeInteger(rate) || rate <= 0 || !Number.isSafeInteger(channels) || channels <= 0) return evidence;
   try {
     const wav = await readFile(audioPath);
     const format = readPcm16Wav(wav);
-    if (format.channels !== 1 || format.sampleRate !== sampleRate || format.dataSize / 2 !== sampleCount
-      || (alignment.wav_sha256 && createHash("sha256").update(wav).digest("hex") !== alignment.wav_sha256)) {
-      return candidateGaps.map(unknown);
-    }
-    pcm = wav.subarray(format.dataStart, format.dataStart + format.dataSize);
-    // Reuse the verified in-memory mono buffer for the selected track's per-sample peaks.
-    if (media.probe.audio.channels > 1 && !await readChannelPeaks(media, alignment, pcm)) return candidateGaps.map(unknown);
-  } catch {
-    return candidateGaps.map(unknown);
-  }
+    if (format.channels !== 1 || format.sampleRate !== manifest.sample_rate || format.dataSize / 2 !== manifest.sample_count
+      || (manifest.wav_sha256 && createHash("sha256").update(wav).digest("hex") !== manifest.wav_sha256)) return evidence;
 
-  const windowSize = Math.max(1, Math.round(sampleRate * PAUSE_WINDOW_MS / 1000));
-  const sampleToMs = (sample) => sample * 1000 / sampleRate;
-  return candidateGaps.map((gap) => {
-    const first = Math.ceil((gap.start_s ?? gap.start_ms / 1000) * sampleRate - 1e-7);
-    const end = Math.ceil((gap.end_s ?? gap.end_ms / 1000) * sampleRate - 1e-7);
-    const evidence = unknown(gap);
-    if (!Number.isSafeInteger(first) || !Number.isSafeInteger(end) || first < 0 || end <= first || end > sampleCount) return evidence;
-    let peak = 0;
-    for (let start = first; start < end; start += windowSize) {
-      const stop = Math.min(start + windowSize, end);
-      let windowPeak = 0;
-      for (let sample = start; sample < stop; sample += 1) {
-        windowPeak = Math.max(windowPeak, Math.abs(pcm.readInt16LE(sample * 2)));
-      }
-      peak = Math.max(peak, windowPeak);
-      if (windowPeak > PAUSE_ACTIVITY_PEAK) evidence.activity_windows.push({ start_ms: sampleToMs(start), end_ms: sampleToMs(stop) });
+    // The transcription WAV retains the full bandwidth only for a matching mono track.
+    if (channels === 1 && rate === format.sampleRate) {
+      const measurements = pauseMeasurements(candidateGaps, rate, manifest.sample_count, channels);
+      measurements.visit(wav.subarray(format.dataStart, format.dataStart + format.dataSize), 0);
+      return measurements.finish(evidence);
     }
-    evidence.clock_verified = true;
-    evidence.peak_level_dbfs = peak ? 20 * Math.log10(peak / PCM_FULL_SCALE) : null;
-    return evidence;
-  });
+    if (!matchesAnalysisClock(media, manifest)) return evidence;
+    const transform = alignedAudioFilter(media.alignment, rate);
+    const measurements = pauseMeasurements(candidateGaps, rate, transform.sample_count, channels);
+    if (await scanTrackSamples(media, transform, measurements.visit)) return measurements.finish(evidence);
+  } catch {
+    // Unverified audio protects the gap from automatic removal.
+  }
+  return evidence;
 }
 
 function makeWaveformSvg(buffer, format, range, tokens, index) {

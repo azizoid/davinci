@@ -72,7 +72,7 @@ async function observe(t, { fixture, markers = [], clock = true, mediaProbe = pr
   const transcript = transcriptWith(...markers);
   const audio = await wavFixture(t, fixture);
   const gaps = plan.buildPauseCandidates(transcript);
-  const evidence = await audioReview.measurePauseEvidence(audio.path, gaps, clock ? audio.alignment : undefined, { probe: { audio: { channels: 1 } } });
+  const evidence = await audioReview.measurePauseEvidence(audio.path, gaps, clock ? audio.alignment : undefined, { probe: { audio: { channels: 1, sample_rate: sampleRate } } });
   return { transcript, observations: plan.buildObservations(transcript, mediaProbe, evidence) };
 }
 
@@ -121,7 +121,7 @@ test("requires a peak above the activity threshold in the final partial window",
   const candidates = [{ id: "pause-test", start_ms: 1000, end_ms: 1041 }];
   for (const [amplitude, count] of [[32, 0], [33, 1]]) {
     const { path, alignment } = await wavFixture(t, { signalStart: 1.0405, signalEnd: 1.041, amplitude });
-    const [measurement] = await audioReview.measurePauseEvidence(path, candidates, alignment, { probe: { audio: { channels: 1 } } });
+    const [measurement] = await audioReview.measurePauseEvidence(path, candidates, alignment, { probe: { audio: { channels: 1, sample_rate: sampleRate } } });
     assert.ok(measurement);
     assert.equal(measurement.activity_windows.length, count);
     if (count) assert.deepEqual(measurement.activity_windows[0], { start_ms: 1040, end_ms: 1041 });

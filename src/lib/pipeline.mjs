@@ -213,12 +213,16 @@ async function inspectSourceVideo(workspace, source, sourceProbe) {
   return { sourceProbe, sourceTiming: { ...timing, source_sha256: source.sha256 } };
 }
 
-async function prepareJobMedia(workspace, job, { pinned, requestedOrdinal } = {}) {
+async function prepareJobMedia(workspace, job, { verifiedEditMedia, previousEditMedia, requestedOrdinal } = {}) {
   const sourceProbe = await probeMedia(join(workspace.projectPath, job.source.path));
   job.settings.dialogue_track ??= selectDialogueTrack(sourceProbe.audio_streams, requestedOrdinal);
   const { sourceTiming } = await inspectSourceVideo(workspace, job.source, sourceProbe);
+  // Replan can reuse a previous conversion only if it matches the freshly measured cadence.
+  if (previousEditMedia && (sourceTiming.cadence === "cfr" || previousEditMedia.kind === "cfr")) {
+    verifiedEditMedia = await verifyJobEditMedia(workspace, job.source, previousEditMedia, { sourceVerified: true }).catch(() => null);
+  }
   const { probe, ...editMedia } = await prepareEditMedia(workspace, job.source, sourceProbe, {
-    timing: sourceTiming, pinned, dialogueTrack: job.settings.dialogue_track,
+    timing: sourceTiming, verifiedEditMedia, dialogueTrack: job.settings.dialogue_track,
   });
   job.edit_media = editMedia;
   await writeJson(workspace.manifestPath, job);
@@ -276,10 +280,7 @@ export async function runReplan(root, options) {
   return runJob(workspace, job, async () => {
     const previousTrack = previousJob.settings?.dialogue_track;
     if (previousTrack) job.settings.dialogue_track = previousTrack;
-    const pinned = previousTrack && previousJob.edit_media
-      ? await verifyJobEditMedia(previous, source, previousJob.edit_media).catch(() => null)
-      : null;
-    const prepared = await prepareJobMedia(workspace, job, { pinned });
+    const prepared = await prepareJobMedia(workspace, job, { previousEditMedia: previousTrack && previousJob.edit_media });
     const media = await describeAnalysisMedia(workspace, job, prepared);
     let analysis;
     try {
@@ -318,7 +319,8 @@ export async function runResume(root, options) {
   if (!(await fileExists(workspace.manifestPath))) throw new Error(`No saved job ${workspace.jobId} in project ${workspace.projectSlug}.`);
   return runJob(workspace, null, async (job) => {
     job.source = await verifyJobSource(workspace, job.source);
-    const pinned = job.edit_media ? await verifyJobEditMedia(workspace, job.source, job.edit_media) : null;
+    const verifiedEditMedia = job.edit_media
+      ? await verifyJobEditMedia(workspace, job.source, job.edit_media, { sourceVerified: true }) : null;
     job.settings ??= { resolve_mode: "fcpxml", render_final: false, dry_run: false };
     if (job.delivery && ["delivered", "dry_run_complete"].includes(job.state)) return job.delivery;
     const editorialPath = join(workspace.planPath, "editorial-plan.json");
@@ -334,11 +336,11 @@ export async function runResume(root, options) {
       }
     }
     const savedEditorial = await readJson(editorialPath);
-    if (!pinned || !(await fileExists(join(workspace.analysisPath, AUDIO_ANALYSIS_MANIFEST)))) {
+    if (!verifiedEditMedia || !(await fileExists(join(workspace.analysisPath, AUDIO_ANALYSIS_MANIFEST)))) {
       await checkSavedReviewCoverage(workspace, savedEditorial);
       throw new Error(`Job ${job.job_id} has historical analysis without a verified picture clock. Use replan to create a revision with verified alignment.`);
     }
-    const prepared = await prepareJobMedia(workspace, job, { pinned });
+    const prepared = await prepareJobMedia(workspace, job, { verifiedEditMedia });
     const media = await describeAnalysisMedia(workspace, job, prepared);
     const analysis = await loadAnalysis(workspace, media, workspace, job);
     const { transcript, observations, probe, sourceTiming } = analysis;

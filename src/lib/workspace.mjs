@@ -70,11 +70,12 @@ export async function verifyJobSource(workspace, source) {
   throw missing();
 }
 
-export async function verifyJobEditMedia(workspace, source, editMedia) {
+export async function verifyJobEditMedia(workspace, source, editMedia, { sourceVerified = false } = {}) {
   const missing = () => new Error(`Could not verify the editing media for job ${workspace.jobId}. Restore the saved editing copy or use replan to create a new revision.`);
   if (editMedia?.source_sha256 !== source.sha256 || !/^[a-f0-9]{64}$/u.test(editMedia.sha256)) throw missing();
   if (editMedia.kind === "original") {
     if (editMedia.path !== source.path || editMedia.sha256 !== source.sha256) throw missing();
+    if (sourceVerified) return editMedia;
   } else if (!["cfr", "selected_audio"].includes(editMedia.kind) || !/^media\/[\p{Letter}\p{Number}_-]+\/edit\.mov$/u.test(editMedia.path)) {
     throw missing();
   }

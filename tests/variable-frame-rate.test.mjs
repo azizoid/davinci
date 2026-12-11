@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -17,19 +19,20 @@ const needsMediaTools = { skip: toolsAvailable ? false : "FFmpeg and FFprobe are
 const frameSeconds = 1 / 30;
 const json = async (path) => JSON.parse(await readFile(path, "utf8"));
 
-async function fixture(t, { vfr = true, extension = "mp4", audioSeconds = 4, videoStart = 0, audioStart = 0 } = {}) {
+async function fixture(t, { vfr = true, extension = "mp4", audioSeconds = 4, videoStart = 0, audioStart = 0,
+  rate = vfr ? "30" : "30000/1001", select = "lt(n,30)+mod(n,2)", videoOptions = [] } = {}) {
   const root = await mkdtemp(join(tmpdir(), "davinchi-vfr-"));
   t.after(() => rm(root, { force: true, recursive: true }));
   const source = join(root, `recording.${extension}`);
   const filters = ["drawbox=color=red:t=fill:enable='gte(t,3.75)'"];
-  if (vfr) filters.push("select='lt(n,30)+mod(n,2)'");
+  if (vfr) filters.push(`select='${select}'`);
   await run("ffmpeg", [
     "-v", "error", "-f", "lavfi", "-itsoffset", String(videoStart),
-    "-i", `color=blue:s=96x64:r=${vfr ? "30" : "30000/1001"}:d=4`,
+    "-i", `color=blue:s=96x64:r=${rate}:d=4`,
     "-f", "lavfi", "-itsoffset", String(audioStart),
     "-i", `sine=frequency=440:sample_rate=48000:duration=${audioSeconds}`,
     "-vf", filters.join(","), "-fps_mode", "passthrough",
-    "-c:v", "libx264", "-threads", "1",
+    "-c:v", "libx264", "-threads", "1", ...videoOptions,
     "-c:a", extension === "mp4" ? "aac" : "pcm_s16le", source,
   ]);
   return { root, source };
@@ -88,6 +91,7 @@ test("prepares VFR without shortening the presented picture", needsMediaTools, a
   assert.equal(reused.sha256, prepared.sha256);
   await writeFile(editPath, "damaged prepared media");
   await assert.rejects(prepareEditMedia(workspace, sourceRef, original, { timing, pinned: prepared }), /verif|checksum/u);
+  await assert.rejects(prepareEditMedia(workspace, sourceRef, original, { timing }), /verif|checksum/u);
 });
 
 test("uses a rounded 30000/1001 CFR original with no reported frame count", needsMediaTools, async (t) => {
@@ -225,8 +229,8 @@ test("checks AAC padding at the audio clock when the picture is 120 fps", needsM
   assert.ok(Math.abs(prepared.probe.audio.start_time_s - probe.audio.start_time_s) <= 0.001);
 });
 
-async function editFixture(t) {
-  const { root, source } = await fixture(t);
+async function editFixture(t, fixtureOptions) {
+  const { root, source } = await fixture(t, fixtureOptions);
   const transcript = join(root, "transcript.json");
   await writeFile(transcript, JSON.stringify({
     words: [
@@ -248,6 +252,41 @@ async function editFixture(t) {
   });
   return { root, source, options: { source, project: "fixture", transcriber: "mock", mockTranscript: transcript, resolveMode: "fcpxml", renderFinal: true } };
 }
+
+test("keeps the final word after a dropped frame on a one-tick-per-frame clock", needsMediaTools, async (t) => {
+  const { root, source, options } = await editFixture(t, {
+    extension: "mov", rate: "25", select: "not(eq(n,25))", videoOptions: ["-bf", "0", "-video_track_timescale", "25"],
+  });
+  const timing = await probeVideoTiming(source);
+  assert.equal(timing.time_base, "1/25");
+  assert.equal(timing.frame_count, 99);
+  assert.equal(timing.duration_s, 4);
+  assert.equal(timing.cadence, "vfr");
+
+  await writeFile(options.mockTranscript, JSON.stringify({ words: [
+    { type: "word", text: "Ending.", start: 3.94, end: 3.99 },
+  ] }));
+  const delivery = await runEdit(root, { ...options, renderFinal: false, captions: true });
+  const workspace = jobWorkspace(root, options.project, delivery.job_id);
+  const job = await json(workspace.manifestPath);
+  assert.equal(job.edit_media.kind, "cfr");
+  const plan = await json(join(workspace.planPath, "edit-plan.json"));
+  assert.equal(plan.source_timebase, "25/1");
+  assert.equal(plan.segments.at(-1).source_end_frame, 100);
+  assert.match(await readFile(join(workspace.outputPath, "captions.srt"), "utf8"), /Ending\./u);
+
+  // Older jobs pinned the 99-frame original as their editing media.
+  job.edit_media = { ...job.edit_media, kind: "original", path: job.source.path, sha256: job.source.sha256 };
+  job.state = "planned";
+  delete job.delivery;
+  await writeFile(workspace.manifestPath, JSON.stringify(job));
+  const saved = { project: options.project, job: job.job_id };
+  await assert.rejects(runResume(root, saved), /Use replan/u);
+  const revision = await runReplan(root, { ...options, ...saved });
+  const revised = jobWorkspace(root, options.project, revision.job_id);
+  assert.equal((await json(revised.manifestPath)).edit_media.kind, "cfr");
+  assert.equal((await json(join(revised.planPath, "edit-plan.json"))).segments.at(-1).source_end_frame, 100);
+});
 
 test("keeps the ending in a keep-all VFR handoff", needsMediaTools, async (t) => {
   const { root, source, options } = await editFixture(t);
@@ -307,6 +346,33 @@ test("keeps the ending in a keep-all VFR handoff", needsMediaTools, async (t) =>
   assert.equal(recoveredPlan.segments.at(-1).source_end_frame, 120);
   assert.equal((await json(oldPlanPath)).segments.at(-1).source_end_frame, 75);
 });
+
+for (const kind of ["original", "cfr"]) {
+  test(`resume and replan hash each distinct media file once with a pinned ${kind}`, needsMediaTools, async (t) => {
+    const { root, options } = await editFixture(t, { vfr: kind === "cfr" });
+    const delivery = await runEdit(root, { ...options, renderFinal: false });
+    const workspace = jobWorkspace(root, options.project, delivery.job_id);
+    const job = await json(workspace.manifestPath);
+    assert.equal(job.edit_media.kind, kind);
+    delete job.delivery;
+    job.state = "planned";
+    await writeFile(workspace.manifestPath, JSON.stringify(job));
+    const editPath = join(workspace.projectPath, job.edit_media.path);
+    const paths = new Set([join(workspace.projectPath, job.source.path), editPath]);
+    const reads = t.mock.method(fs, "createReadStream");
+    syncBuiltinESMExports();
+    t.after(() => { reads.mock.restore(); syncBuiltinESMExports(); });
+    const saved = { project: options.project, job: delivery.job_id };
+    for (const command of [runResume, runReplan]) {
+      reads.mock.resetCalls();
+      await command(root, saved);
+      const mediaReads = reads.mock.calls.map((call) => call.arguments[0]).filter((path) => paths.has(path));
+      assert.deepEqual(mediaReads.sort(), [...paths].sort());
+    }
+    await writeFile(editPath, "modified media");
+    await assert.rejects(runResume(root, saved), /Could not verify the (original|editing) media/u);
+  });
+}
 
 test("picture QC accepts final-frame quantization and rejects overextended ranges", () => {
   const probe = { video: { fps: 30, frames: 119 }, format: { duration_s: 4.5 } };

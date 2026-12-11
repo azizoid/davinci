@@ -138,8 +138,13 @@ export async function probeVideoTiming(sourcePath, videoIndex) {
   const average = positiveRational(stream.avg_frame_rate);
   let candidates = [...new Set([nominal, average, ...STANDARD_RATES].filter(Boolean))]
     .map((rate) => ({ rate, ticksPerFrame: 1 / (parseRational(rate) * tick) }));
-  const matchGrid = (offset, index) => {
-    candidates = candidates.filter(({ ticksPerFrame }) => Math.abs(offset - index * ticksPerFrame) <= 1 + 1e-7);
+  const matchGrid = (offset, index, interval) => {
+    candidates = candidates.filter(({ ticksPerFrame }) => {
+      // Allow timestamp rounding, but never let a coarse tick hide a whole frame.
+      const tolerance = Math.min(1, ticksPerFrame / 2) + 1e-7;
+      return Math.abs(offset - index * ticksPerFrame) <= tolerance
+        && Math.abs(interval - ticksPerFrame) <= tolerance;
+    });
   };
   let count = 0;
   let first = null;
@@ -151,7 +156,7 @@ export async function probeVideoTiming(sourcePath, videoIndex) {
     if (pts === null || (last !== null && pts < last)) throw unresolved("missing or nonmonotone presentation timestamp");
     first ??= pts;
     if (pts === last) candidates = [];
-    if (candidates.length) matchGrid(pts - first, count);
+    if (last !== null && candidates.length) matchGrid(pts - first, count, pts - last);
     penultimate = last;
     last = pts;
     lastDuration = integerField(frame.duration) || integerField(frame.pkt_duration);
@@ -187,7 +192,7 @@ export async function probeVideoTiming(sourcePath, videoIndex) {
     }
   }
   if (!Number.isSafeInteger(end) || end <= last) throw unresolved("missing presentation end for the final picture");
-  if (candidates.length) matchGrid(end - first, count);
+  if (candidates.length) matchGrid(end - first, count, end - last);
   const constant = candidates[0];
   return {
     cadence: constant ? "cfr" : "vfr",
