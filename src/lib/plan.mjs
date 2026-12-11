@@ -1,4 +1,5 @@
 import { parseRational } from "./runtime.mjs";
+import { assertWholeWords, classifySourceWords, keptTranscriptWords, mergeFrameIntervals, subtractFrameIntervals, wordSafeRemovalFrames } from "./word-safe.mjs";
 
 const FILLERS = new Set(["um", "uh", "uhm", "hmm", "hm", "er", "erm", "ah", "agh"]);
 const CUTTABLE_FILLERS = new Set(["um", "uh", "uhm", "hmm", "hm", "er", "erm"]);
@@ -206,6 +207,7 @@ function buildRemovalDecisions(observationSet, { allowSpeechCleanup = true } = {
           : "Remove a requested non-semantic hesitation token without changing the sentence meaning.",
         confidence: observation.confidence ?? 0.8,
         observation_ids: startsAfterPause ? [precedingGap.id, observation.id] : [observation.id],
+        removable_word_ids: observation.evidence,
       });
       continue;
     }
@@ -221,6 +223,7 @@ function buildRemovalDecisions(observationSet, { allowSpeechCleanup = true } = {
         reason: "Remove an immediately repeated word when the repetition is not semantic.",
         confidence: observation.confidence ?? 0.8,
         observation_ids: [observation.id],
+        removable_word_ids: [observation.evidence.at(-1)],
       });
     }
 
@@ -269,44 +272,28 @@ export function sourceRangeToFrames(range, probe, { inward = false } = {}) {
   };
 }
 
-function subtractFrameRanges(range, exclusions) {
-  let remainder = range.start_frame < range.end_frame ? [range] : [];
-  for (const excluded of exclusions) {
-    remainder = remainder.flatMap((part) => {
-      if (part.end_frame <= excluded.start_frame || part.start_frame >= excluded.end_frame) return [part];
-      const left = { start_frame: part.start_frame, end_frame: excluded.start_frame };
-      const right = { start_frame: excluded.end_frame, end_frame: part.end_frame };
-      return [left, right].filter((candidate) => candidate.start_frame < candidate.end_frame);
-    });
-  }
-  return remainder;
-}
-
-function resolveRemovalProposals(proposals, reviewFrames, transcript, probe) {
+function resolveRemovalProposals(proposals, reviewFrames, transcript, probe, frameLimit) {
   const decisions = [];
   const skipped = [];
-  const removals = [];
+  let removals = [];
   const toMs = (frame) => frame * 1000 / probe.video.fps;
-  const words = transcript.words.map((word) => {
-    const start_ms = word.start_s * 1000;
-    const end_ms = word.end_s * 1000;
-    return { start_ms, end_ms, ...sourceRangeToFrames({ start_ms, end_ms }, probe) };
-  });
-  const duration = (ranges) => ranges.reduce((total, part) => total + part.end_frame - part.start_frame, 0);
-  for (const proposal of proposals) {
-    // Omission is the complement of outward-rounded keep ranges.
-    const original = sourceRangeToFrames(proposal, probe, { inward: proposal.reason_code === "editorial_not_selected" });
-    const afterReview = subtractFrameRanges(original, reviewFrames);
-    const protectedWords = proposal.reason_code === "editorial_content_cleanup"
-      ? words.filter((word) => word.start_ms < proposal.start_ms || word.end_ms > proposal.end_ms
-        || !afterReview.some((part) => part.start_frame <= word.start_frame && part.end_frame >= word.end_frame))
-      : [];
-    const afterWords = afterReview.flatMap((part) => subtractFrameRanges(part, protectedWords));
-    const effective = afterWords.flatMap((part) => subtractFrameRanges(part, removals));
+  const reviews = mergeFrameIntervals(reviewFrames);
+  const inwardProposals = proposals.map((proposal) => ({
+    ...proposal, ...sourceRangeToFrames(proposal, probe, { inward: true }),
+  }));
+  const { candidates, allowed } = wordSafeRemovalFrames(inwardProposals, reviews, transcript, probe.video.fps, frameLimit);
+  const duration = (ranges) => ranges.reduce((total, part) => total + Math.max(0, part.end_frame - part.start_frame), 0);
+  for (const [proposalIndex, { removable_word_ids, ...proposal }] of proposals.entries()) {
+    const original = candidates[proposalIndex];
+    const afterReview = subtractFrameIntervals(original, reviews);
+    const afterWords = allowed[proposalIndex];
+    const effective = afterWords.flatMap((part) => subtractFrameIntervals(part, removals));
     const adjustmentReasons = [];
     if (duration(afterReview) < duration([original])) adjustmentReasons.push("review_protection");
     if (duration(afterWords) < duration(afterReview)) adjustmentReasons.push("word_boundary");
     if (duration(effective) < duration(afterWords)) adjustmentReasons.push("already_selected_for_removal");
+    if (duration([original]) && (Math.abs(toMs(original.start_frame) - proposal.start_ms) > 1e-7
+      || Math.abs(toMs(original.end_frame) - proposal.end_ms) > 1e-7)) adjustmentReasons.push("frame_boundary");
     const evidence = { start_ms: proposal.start_ms, end_ms: proposal.end_ms, reason: proposal.reason };
     if (!effective.some((part) => part.end_frame > part.start_frame)) {
       skipped.push({
@@ -318,8 +305,8 @@ function resolveRemovalProposals(proposals, reviewFrames, transcript, probe) {
       });
       continue;
     }
+    removals = mergeFrameIntervals([...removals, ...effective]);
     for (const [index, part] of effective.entries()) {
-      removals.push(part);
       decisions.push({
         ...proposal,
         id: index === 0 ? proposal.id : `${proposal.id}-${index + 1}`,
@@ -331,7 +318,7 @@ function resolveRemovalProposals(proposals, reviewFrames, transcript, probe) {
       });
     }
   }
-  return { decisions, skipped, removals: removals.sort((a, b) => a.start_frame - b.start_frame) };
+  return { decisions, skipped, removals };
 }
 
 export function buildEditPlan(transcript, observations, probe, identifiers, editorialPlan = null) {
@@ -377,8 +364,8 @@ export function buildEditPlan(transcript, observations, probe, identifiers, edit
   }));
   const heuristic = buildRemovalDecisions(observations, { allowSpeechCleanup: !editorialPlan });
   const proposals = [...omittedDecisions, ...explicitDecisions, ...heuristic];
-  const { decisions, skipped, removals } = resolveRemovalProposals(proposals, reviewFrames, transcript, probe);
-  const sourceRanges = subtractFrameRanges({ start_frame: 0, end_frame: frameLimit }, removals);
+  const { decisions, skipped, removals } = resolveRemovalProposals(proposals, reviewFrames, transcript, probe, frameLimit);
+  const sourceRanges = subtractFrameIntervals({ start_frame: 0, end_frame: frameLimit }, removals);
 
   const segments = [];
   let timelineStart = 0;
@@ -415,6 +402,16 @@ export function buildEditPlan(transcript, observations, probe, identifiers, edit
     ...reviewDecisions,
   ];
 
+  const editPlan = upgradeEditPlan({
+    schema_version: "1.0",
+    plan_id: identifiers.jobId,
+    source_timebase: probe.video.fps_expression,
+    timeline_timebase: probe.video.fps_expression,
+    segments,
+    chapters: mapChapters(editorialPlan?.chapters || [], segments, probe),
+    review_ranges: reviewRanges,
+    omitted_enhancements: [],
+  });
   return {
     decisionList: {
       schema_version: "1.0",
@@ -424,18 +421,9 @@ export function buildEditPlan(transcript, observations, probe, identifiers, edit
       skipped_removals: skipped,
       editorial: editorialMetadata,
     },
-    editPlan: upgradeEditPlan({
-      schema_version: "1.0",
-      plan_id: identifiers.jobId,
-      source_timebase: probe.video.fps_expression,
-      timeline_timebase: probe.video.fps_expression,
-      segments,
-      chapters: mapChapters(editorialPlan?.chapters || [], segments, probe),
-      review_ranges: reviewRanges,
-      omitted_enhancements: [],
-    }),
-    keptWords: transcript.words,
-    removedIntervals: mergeIntervals(removals.map((range) => ({ start_ms: toMs(range.start_frame), end_ms: toMs(range.end_frame) }))),
+    editPlan,
+    keptWords: keptTranscriptWords(transcript, editPlan, probe),
+    removedIntervals: removals.map((range) => ({ start_ms: toMs(range.start_frame), end_ms: toMs(range.end_frame) })),
   };
 }
 
@@ -484,23 +472,6 @@ function mapChapters(chapters, segments, probe) {
   return mapped;
 }
 
-function sourceToTimelineMs(ms, segments, probe, boundary = "start") {
-  const fps = probe.video.fps;
-  const sourceFrame = boundary === "end"
-    ? Math.ceil((ms / 1000) * fps - 1e-7)
-    : Math.floor((ms / 1000) * fps + 1e-7);
-  const segment = segments.find(
-    (candidate) => sourceFrame >= candidate.source_start_frame && sourceFrame < candidate.source_end_frame,
-  );
-  if (!segment && boundary === "end") {
-    const previous = segments.find((candidate) => candidate.source_end_frame === sourceFrame);
-    if (previous) return ((previous.timeline_start_frame + previous.source_end_frame - previous.source_start_frame) / fps) * 1000;
-  }
-  if (!segment) return null;
-  const timelineFrame = segment.timeline_start_frame + (sourceFrame - segment.source_start_frame);
-  return (timelineFrame / fps) * 1000;
-}
-
 export function buildSrt(transcript, editPlan, probe) {
   const cues = [];
   let current = [];
@@ -514,18 +485,21 @@ export function buildSrt(transcript, editPlan, probe) {
     currentEnd = null;
   };
 
-  for (const word of transcript.words) {
-    const start = sourceToTimelineMs(word.start_s * 1000, editPlan.segments, probe);
-    const end = sourceToTimelineMs(word.end_s * 1000, editPlan.segments, probe, "end");
-    if (start === null || end === null) {
+  const fps = parseRational(editPlan.timeline_timebase || probe.video.fps_expression) || probe.video.fps;
+  const classified = classifySourceWords(transcript, editPlan, probe);
+  assertWholeWords(classified);
+  for (const { word, status, start_frame, end_frame } of classified) {
+    if (status === "removed") {
       flush();
       continue;
     }
-    if (current.length && (start - currentEnd > 700 || current.length >= 8)) flush();
+    const start = start_frame * 1000 / fps;
+    const end = end_frame * 1000 / fps;
+    const cueBoundary = start - currentEnd > 700 || current.length >= 8 || /[.!?]$/u.test(current.at(-1) || "");
+    if (current.length && start >= currentEnd && cueBoundary) flush();
     if (currentStart === null) currentStart = start;
-    currentEnd = end;
-    current.push(word.text.trim());
-    if (/[.!?]$/u.test(word.text.trim())) flush();
+    currentEnd = Math.max(currentEnd ?? end, end);
+    current.push(word.text.replaceAll(/\s+/gu, " ").trim());
   }
   flush();
 

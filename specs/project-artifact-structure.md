@@ -17,7 +17,7 @@ The CLI groups work by video. Intake stays in `work/inbox/`. Existing project fo
 projects/<slug>/
 |-- raw/                   # immutable source copies
 |-- .work/<job-id>/        # job.json, analysis, plans, execution records
-|-- edits/<job-id>/        # one revision of captions, chapters, handoff, optional render
+|-- edits/<job-id>/        # one revision of chapters, handoff, optional captions and render
 `-- project.json           # latest_job_id and latest_edit_path
 ```
 
@@ -143,7 +143,7 @@ Schemas and exact field definitions will be versioned during implementation. Str
 ```text
 results/<job-id>/
 |-- final.mp4
-|-- captions.srt
+|-- captions.srt            # optional export
 `-- checksums.txt
 ```
 

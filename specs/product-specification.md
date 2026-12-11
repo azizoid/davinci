@@ -20,7 +20,7 @@ Optional instructions MAY accompany the recording, but their absence MUST NOT pr
 - Produce deliberate pacing rather than mechanically removing every silence.
 - Use punch-ins, cutaways, and licensed B-roll to improve clarity and conceal otherwise distracting edits.
 - Improve speech intelligibility and loudness consistency while retaining natural voice quality.
-- Generate accurate, readable, timed captions.
+- Support optional timed captions.
 - Construct and render the final timeline in DaVinci Resolve through an MCP integration.
 - Preserve provenance, edit decisions, logs, and enough state to audit or resume a job.
 
@@ -81,13 +81,13 @@ Optional instructions MAY accompany the recording, but their absence MUST NOT pr
 
 ### Captions
 
-- The system MUST create captions from the final edited dialogue, not merely reuse unedited source timings.
+- Captions are off by default. When requested, the system MUST generate them from the final edited dialogue.
 - Captions MUST be spell-checked, synchronized, readable, and free of text removed from the final cut.
-- At least one portable caption file MUST be delivered; burned-in captions depend on the output profile.
+- Deliver a portable SRT when requested and verified. If subtitle export fails, publish the edit and report the omitted file.
 
 ### DaVinci Resolve And Render
 
-- Codex MUST use the approved DaVinci Resolve MCP integration to create or update the project, media pool, timeline, edits, effects, captions, and render job.
+- Codex MUST use the approved DaVinci Resolve MCP integration to create or update the project, media pool, timeline, edits, effects, requested captions, and render job.
 - Timeline changes MUST derive from the saved edit plan so that the external artifacts and Resolve state agree.
 - The Resolve executor MUST receive a validated operation plan generated from the edit plan, rather than raw natural-language instructions.
 - The workflow MUST save the editable Resolve project or an agreed portable project export when supported.
@@ -95,7 +95,7 @@ Optional instructions MAY accompany the recording, but their absence MUST NOT pr
 
 ### Delivery And Reporting
 
-- The final render and captions MUST be placed under `results/<job-id>/` by default. The completed automation-owned Resolve project MUST remain available in Resolve; a portable project export MAY be placed in results when requested or required by the delivery profile. Transcripts, detailed provenance, operation logs, and internal review artifacts MUST remain private under `work/` unless explicitly requested.
+- The final render and any requested captions MUST be placed under `results/<job-id>/` by default. The completed automation-owned Resolve project MUST remain available in Resolve; a portable project export MAY be placed in results when requested or required by the delivery profile. Transcripts, detailed provenance, operation logs, and internal review artifacts MUST remain private under `work/` unless explicitly requested.
 - The report MUST summarize material removals, selected takes, external media, warnings, render settings, and validation outcomes.
 - Intermediate files MUST remain in `work/`; only user-facing deliverables belong in `results/`.
 
@@ -122,10 +122,10 @@ A normal single-speaker recording passes when one `edit this` request produces:
 
 - a coherent final video with no obvious mistakes, abandoned takes, distracting fillers, or excessive dead air;
 - natural pacing and intelligible, consistently leveled speech;
-- accurate synchronized captions;
+- accurate synchronized captions when requested;
 - relevant visual treatment with no unlicensed or untraceable media;
 - a valid DaVinci Resolve timeline and successful final render;
-- the final render and captions, with private audit artifacts retained in the job workspace as defined in [`project-artifact-structure.md`](project-artifact-structure.md);
+- the final render and any requested captions, with private audit artifacts retained in the job workspace as defined in [`project-artifact-structure.md`](project-artifact-structure.md);
 - no mandatory user interaction after the initial request unless a documented blocker occurs.
 
 The equivalent button acceptance test is: one recording is dropped into the control panel, **Edit Video** is pressed once, and the same outputs are produced without the user operating an intermediate tool.

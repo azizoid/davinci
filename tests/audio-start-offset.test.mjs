@@ -174,7 +174,7 @@ function mockProviders(t, { cut = 0, allowSpeech = true } = {}) {
     const range = (start_ms, end_ms, reason, phrase_ids) => ({ start_ms, end_ms, reason, confidence: 1, phrase_ids });
     const output = {
       keep_ranges: [range(cut, 4000, "Keep coherent marker.", phraseIds)],
-      remove_ranges: cut ? [range(0, cut, "Remove opening silence.", [])] : [],
+      remove_ranges: cut ? [range(0, cut, "Remove opening silence.", phraseIds.slice(0, 1))] : [],
       review_ranges: [],
       chapters: [],
       summary: "Marker test.",
@@ -219,7 +219,7 @@ for (const cut of [0, 500]) {
     await makeSource(mediaPath, { audioStart: 1, signal: "if(lt(n,4000),0.4*sin(2*PI*440*n/16000),0)+if(between(n,24000,28000),0.4*sin(2*PI*440*n/16000),0)" });
     const music = join(root, "background.wav");
     await run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo", "-t", "4", music]);
-    const delivery = await runEdit(root, { source: mediaPath, project: "fixture", renderFinal: true, music });
+    const delivery = await runEdit(root, { source: mediaPath, project: "fixture", renderFinal: true, music, captions: true });
     const workspace = jobWorkspace(root, "fixture", delivery.job_id);
     const render = await readJson(join(workspace.resolvePath, "render-result.json"));
     assert.equal(render.music_track, "background.wav");
@@ -252,7 +252,7 @@ test("two aligned revisions keep the WAV, raw JSON and source time", needsMediaT
   const times = mockProviders(t);
   const mediaPath = join(root, "fixture.mov");
   await makeSource(mediaPath, { audioStart: 1 });
-  let delivery = await runEdit(root, { source: mediaPath, project: "fixture" });
+  let delivery = await runEdit(root, { source: mediaPath, project: "fixture", captions: true });
   const first = await assertAnalysis(jobWorkspace(root, "fixture", delivery.job_id), 1);
   for (let revision = 0; revision < 2; revision += 1) {
     delivery = await runReplan(root, { project: "fixture", job: delivery.job_id });
@@ -260,6 +260,7 @@ test("two aligned revisions keep the WAV, raw JSON and source time", needsMediaT
     const aligned = await assertAnalysis(workspace, 1);
     assert.deepEqual(aligned, first);
     assert.equal(await cueStartMs(workspace), 1000);
+    assert.equal((await readJson(workspace.manifestPath)).settings.captions, true);
   }
   assert.deepEqual(times, [1]);
 });
@@ -296,6 +297,7 @@ for (const late of [false, true]) {
       const { manifest } = await assertAnalysis(revised, 0);
       assert.equal(manifest.raw_transcript_origin_s, late ? 1 : 0);
       assert.equal(await cueStartMs(revised), late ? 1000 : 0);
+      assert.equal((await readJson(revised.manifestPath)).settings.captions, true);
       assert.deepEqual(await readFile(join(revised.analysisPath, "transcript.raw.json")), await readFile(join(workspace.analysisPath, "transcript.raw.json")));
       previous = result.job_id;
     }

@@ -17,11 +17,13 @@ async function main() {
   if (command !== "edit" && Object.hasOwn(options, "audioTrack")) {
     throw new Error("--audio-track is only available for edit. Run a fresh edit to change the saved track.");
   }
+  if (command === "resume" && options.captions) throw new Error("Resume uses saved caption settings. Use replan --captions to request subtitles.");
   const result = await commands[command](dataRoot, options, PROJECT_ROOT);
   console.log(`[${result.job_id}] delivery status: ${result.status.replaceAll("_", " ")}`);
   console.log(`[${result.job_id}] Resolve timeline handoff: ${result.fcpxml_path}`);
   if (result.project_export_path) console.log(`[${result.job_id}] Resolve project export: ${result.project_export_path}`);
   if (result.render_path) console.log(`[${result.job_id}] rendered: ${result.render_path}`);
+  for (const warning of result.warnings || []) console.warn(warning);
   if (result.status === "dry_run") console.log(`[${result.job_id}] dry run complete`);
 }
 
@@ -30,6 +32,7 @@ function parseArgs(args) {
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index];
     if (argument === "--dry-run") options.dryRun = true;
+    else if (argument === "--captions") options.captions = true;
     else if (argument === "--render-final") options.renderFinal = true;
     else if (argument === "--audio-track") {
       options.audioTrack = args[index + 1] && !args[index + 1].startsWith("--") ? args[++index] : null;
@@ -48,7 +51,7 @@ function parseArgs(args) {
 }
 
 function printHelp() {
-  console.log(`Usage:\n  node src/cli.mjs edit [--source <file>] [--audio-track <zero-based audio ordinal>] [--keyterms "Codex,Claude"] [--music <file>] [--render-final] [--dry-run]\n  node src/cli.mjs replan --project <slug> --job <job-id>\n  node src/cli.mjs resume --project <slug> --job <job-id>\n\nDrop a recording into Videos and run edit. Data stays in Videos by default or in DAVINCHI_DATA_DIR if configured. The default edit prepares an editable FCPXML cut timeline. --render-final optionally creates an MP4 preview. replan reuses cached transcription and never renders. resume uses the saved plan and delivery settings.`);
+  console.log(`Usage:\n  node src/cli.mjs edit [--source <file>] [--audio-track <zero-based audio ordinal>] [--keyterms "Codex,Claude"] [--music <file>] [--render-final] [--captions] [--dry-run]\n  node src/cli.mjs replan --project <slug> --job <job-id> [--captions]\n  node src/cli.mjs resume --project <slug> --job <job-id>\n\nDrop a recording into Videos and run edit. Data stays in Videos by default or in DAVINCHI_DATA_DIR if configured. The default edit prepares an editable FCPXML cut timeline. --render-final creates an MP4 preview. --captions exports a separate SRT file. replan reuses cached transcription and never renders. resume uses the saved plan and delivery settings.`);
 }
 
 main().catch((error) => {

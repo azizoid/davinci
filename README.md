@@ -2,7 +2,7 @@
 
 Drop your recording into **Videos**, then open the project in Codex and say **“Edit this video.”** [Start here for the first edit](START-HERE.md).
 
-The editor runs through Docker and produces an editable FCPXML timeline for DaVinci Resolve, with captions and chapters. You can also request an MP4 preview.
+The editor runs through Docker and produces an editable FCPXML timeline for DaVinci Resolve, with chapters. Add `--captions` for a separate SRT file or `--render-final` for an MP4 preview.
 
 ## First E2E Slice
 
@@ -15,7 +15,7 @@ The current implementation performs:
 5. Structured content selection for hook, context, main points, redundancy, tangents, and conclusion.
 6. Safe filler, repetition, and pause cleanup within selected content.
 7. A saved frame-aware edit plan that drives the FCPXML, optional preview, and Resolve bridge.
-8. Speaker-paced cut timing, AI chapter data, captions, and private execution artifacts.
+8. Speaker-paced cut timing, AI chapter data, optional captions, and private execution artifacts.
 
 The editorial planner uses a hosted text model. Only transcript text, timestamps, and observations are sent to it; the raw video stays local.
 
@@ -126,7 +126,9 @@ If planning stops after saving `plan/editorial-plan.json`, resume that job witho
 docker compose run --rm editor resume --project <video-slug> --job <job-id>
 ```
 
-Resume uses that job's saved delivery mode and render settings. It prints the existing output paths for a completed job. Use `replan --project <video-slug> --job <job-id>` to make a new FCPXML revision with the recorded track and cached transcription. For older jobs with multiple audio tracks, replan checks that the saved analysis WAV matches the current selection before reusing its transcription.
+Subtitles are optional. If a requested SRT fails validation, the editor delivers the timeline and records a warning in `delivery.json`. Word boundaries are checked on every edit. New revisions inherit the caption setting, and `replan --captions` enables it for a revision.
+
+Resume uses the job's saved delivery settings. It prints the existing output paths for a completed job. Use `replan --project <video-slug> --job <job-id>` to make a new FCPXML revision with the recorded track and cached transcription. For older jobs with multiple audio tracks, replan checks that the saved analysis WAV matches the current selection before reusing its transcription.
 
 ### Optional Studio Bridge
 
@@ -163,7 +165,7 @@ projects/your-video/
 |-- project.json                      # latest published edit
 |-- edits/<job-id>/
 |   |-- final.mp4                     # when rendering is requested
-|   |-- captions.srt
+|   |-- captions.srt                  # when --captions is requested and export succeeds
 |   |-- chapters.json
 |   |-- delivery.json                 # output inventory and status
 |   |-- assets/chapter-*.txt

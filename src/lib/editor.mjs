@@ -25,7 +25,8 @@ Apply these priorities in order:
 
 Do not plan B-roll, music, or generated speech. Plan only source-grounded dialogue selection and chapter timestamps.
 
-Return source ranges using the supplied millisecond timestamps. Ranges must be ordered, non-overlapping, and grounded in the supplied phrase IDs. Keep ranges are the complete source material for the final assembly. Remove ranges explain content omitted from the selected assembly. Speech-level cleanup is your decision; no automatic filler/repetition removal will run after your plan. Use review ranges for ambiguous starts where cutting could change meaning.`;
+Return source ranges using the supplied millisecond timestamps. Ranges must be ordered, non-overlapping, and grounded in the supplied phrase IDs. Keep ranges are the complete source material for the final assembly. Remove ranges explain content omitted from the selected assembly. Speech-level cleanup is your decision; no automatic filler/repetition removal will run after your plan. Use review ranges for ambiguous starts where cutting could change meaning.
+Cite exactly the phrase IDs whose timed tokens overlap each range. For example, a spoken range at 100–400 ms overlapping tokens from phrase-000001 cites ["phrase-000001"]. A pause at 500–900 ms between the last token of phrase-000001 and the first token of phrase-000002 cites ["phrase-000001", "phrase-000002"]. A range entirely before or after speech cites its sole neighboring phrase.`;;
 
 const EDITORIAL_SCHEMA = {
   type: "object",
@@ -199,14 +200,30 @@ function responseText(body) {
   return text.join("\n");
 }
 
-function validateRanges(plan, durationMs) {
+export function validateRanges(plan, durationMs, phrases) {
+  const tokens = phrases.flatMap((phrase) => phrase.tokens.map((token) => ({ ...token, phraseId: phrase.id })));
+  const silentKeepAll = !tokens.length && plan.provider === "heuristic" && plan.keep_ranges?.length === 1
+    && !plan.remove_ranges?.length && !plan.review_ranges?.length;
   for (const key of ["keep_ranges", "remove_ranges", "review_ranges"]) {
+    let previous;
     for (const range of plan[key] || []) {
       if (!Number.isInteger(range.start_ms) || !Number.isInteger(range.end_ms)) {
         throw new Error(`Editorial planner returned non-integer ${key} timestamps.`);
       }
       if (range.start_ms < 0 || range.end_ms <= range.start_ms || range.end_ms > durationMs) {
         throw new Error(`Editorial planner returned an invalid ${key} range: ${JSON.stringify(range)}`);
+      }
+      const evidence = `${key} [${range.start_ms}, ${range.end_ms}) with phrase IDs ${JSON.stringify(range.phrase_ids)}`;
+      if (previous && (range.start_ms < previous.start_ms
+        || (key !== "review_ranges" && range.start_ms < previous.end_ms))) {
+        throw new Error(`Editorial planner returned out-of-order or overlapping ranges: ${evidence}.`);
+      }
+      previous = range;
+      const expected = rangePhraseIds(range, tokens);
+      const hasEvidence = Boolean(expected.size) || (silentKeepAll && range.start_ms === 0 && range.end_ms === durationMs);
+      if (!hasEvidence || !Array.isArray(range.phrase_ids) || new Set(range.phrase_ids).size !== expected.size
+        || range.phrase_ids.some((id) => !expected.has(id))) {
+        throw new Error(`Editorial planner returned invalid phrase evidence for ${evidence}. Expected ${JSON.stringify([...expected])}.`);
       }
     }
   }
@@ -221,12 +238,29 @@ function validateRanges(plan, durationMs) {
   return { ...plan, chapters };
 }
 
+function rangePhraseIds(range, tokens) {
+  const overlapping = new Set();
+  let before;
+  let after;
+  for (const token of tokens) {
+    if (token.end_ms <= range.start_ms) {
+      if (!before || token.end_ms > before.end_ms) before = token;
+    } else if (token.start_ms >= range.end_ms) {
+      if (!after || token.start_ms < after.start_ms) after = token;
+    } else {
+      overlapping.add(token.phraseId);
+    }
+  }
+  if (overlapping.size) return overlapping;
+  return new Set([before, after].filter(Boolean).map(({ phraseId }) => phraseId));
+}
+
 export async function createEditorialPlan(transcript, observations, probe, providerOverride) {
   const provider = providerOverride || process.env.EDITOR_PROVIDER || "openai";
   const view = buildEditorialView(transcript, observations);
   const durationMs = Math.ceil(pictureDurationSeconds(probe) * 1000);
   if (provider === "heuristic") {
-    return {
+    const plan = {
       schema_version: "1.0",
       provider,
       model: "deterministic-safe-cleanup",
@@ -238,6 +272,7 @@ export async function createEditorialPlan(transcript, observations, probe, provi
       summary: "Heuristic dry-run: retain the full source and apply only safe deterministic cleanup.",
       warnings: ["This is not a content-selection pass."],
     };
+    return validateRanges(plan, durationMs, view.phrases);
   }
   if (provider !== "openai") {
     throw new Error(`Unsupported editorial provider '${provider}'. Use 'openai' for the content planner.`);
@@ -301,6 +336,6 @@ export async function createEditorialPlan(transcript, observations, probe, provi
     provider,
     model: process.env.EDITOR_MODEL || "gpt-5.6",
     phrases: view.phrases,
-    ...validateRanges(plan, durationMs),
+    ...validateRanges(plan, durationMs, view.phrases),
   };
 }

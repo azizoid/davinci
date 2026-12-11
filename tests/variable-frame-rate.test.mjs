@@ -251,7 +251,7 @@ async function editFixture(t) {
 
 test("keeps the ending in a keep-all VFR handoff", needsMediaTools, async (t) => {
   const { root, source, options } = await editFixture(t);
-  const delivery = await runEdit(root, options);
+  const delivery = await runEdit(root, { ...options, captions: true });
   const workspace = jobWorkspace(root, options.project, delivery.job_id);
   const srt = await readFile(join(workspace.outputPath, "captions.srt"), "utf8");
   assert.match(srt, /Ending\./u);

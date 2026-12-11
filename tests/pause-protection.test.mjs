@@ -12,6 +12,7 @@ import { run, sha256, writeJson } from "../src/lib/runtime.mjs";
 import { jobWorkspace } from "../src/lib/workspace.mjs";
 import * as plan from "../src/lib/plan.mjs";
 import { normalizeTranscript } from "../src/lib/transcribe.mjs";
+import { makeVerifiedJob, verifiedJobOptions } from "./verified-job-fixture.mjs";
 
 const sampleRate = 16_000;
 const probe = {
@@ -274,27 +275,27 @@ test("replan replaces stale gap evidence using the aligned saved WAV", async (t)
   assert.equal(await sha256(join(revision.analysisPath, "audio.wav")), await sha256(join(previous.analysisPath, "audio.wav")));
 });
 
-test("keeps passed QC when resuming an interrupted publish", async (t) => {
-  const root = await mkdtemp(join(tmpdir(), "pause-publish-"));
-  t.after(() => rm(root, { recursive: true, force: true }));
-  const workspace = jobWorkspace(root, "demo", "publish-resume");
-  const source = join(workspace.projectPath, "raw", "source.mov");
-  await mkdir(join(workspace.projectPath, "raw"), { recursive: true });
-  await writeFile(source, "Pinned media fixture");
-  const delivery = { job_id: workspace.jobId, status: "dry_run" };
-  await writeJson(workspace.manifestPath, {
-    schema_version: "1.0", job_id: workspace.jobId, project_id: "demo", state: "ready_to_publish",
-    source: { path: "raw/source.mov", sha256: await sha256(source) },
-    settings: { resolve_mode: "fcpxml", dry_run: true }, delivery,
+test("keeps passed QC when resuming an interrupted publish", verifiedJobOptions, async (t) => {
+  const { root, workspace } = await makeVerifiedJob(t, {
+    project: "demo", words: transcriptWith().words, rate: "25", frames: 225, duration: 9,
   });
-  const qc = { status: "passed", checks: [{ name: "edit_plan", status: "passed" }] };
+  const phrase_ids = ["phrase-000001", "phrase-000002"];
+  await writeJson(join(workspace.planPath, "editorial-plan.json"), editorial({
+    keep_ranges: [{ start_ms: 0, end_ms: 9000, phrase_ids }],
+    review_ranges: [{ ...reviewedReaction, phrase_ids }],
+  }));
+
+  const job = JSON.parse(await readFile(workspace.manifestPath, "utf8"));
+  job.settings.dry_run = true;
+  await writeJson(workspace.manifestPath, job);
+  const resume = () => runResume(root, { project: "demo", job: workspace.jobId });
+  const delivery = await resume();
   const reportPath = join(workspace.jobPath, "validation", "qc-report.json");
-  await writeJson(reportPath, qc);
-  await writeJson(join(workspace.analysisPath, "media-probe.json"), probe);
-  await writeJson(join(workspace.planPath, "editorial-plan.json"), editorial({ review_ranges: [reviewedReaction] }));
-  await writeJson(join(workspace.planPath, "edit-plan.json"), {
-    plan_id: workspace.jobId, segments: [{ source_start_frame: 0, source_end_frame: 225 }],
-  });
-  assert.deepEqual(await runResume(root, { project: "demo", job: workspace.jobId }), delivery);
+  const qc = JSON.parse(await readFile(reportPath, "utf8"));
+  assert.equal(qc.status, "passed");
+
+  const interrupted = JSON.parse(await readFile(workspace.manifestPath, "utf8"));
+  await writeJson(workspace.manifestPath, { ...interrupted, state: "ready_to_publish" });
+  assert.deepEqual(await resume(), delivery);
   assert.deepEqual(JSON.parse(await readFile(reportPath, "utf8")), qc);
 });

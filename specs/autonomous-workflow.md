@@ -71,7 +71,7 @@ The decision pass MUST happen after observation analysis and before any cut is r
 - Confirm Resolve and the approved MCP server are reachable and compatible.
 - Create or open the job project, import media, and create a named timeline.
 - Apply the content edit from source time ranges in the saved edit plan.
-- Add transitions, room tone, punch-ins, B-roll, audio treatment, and captions.
+- Add transitions, room tone, punch-ins, B-roll, audio treatment, and any requested captions.
 - Save the project and export a portable project artifact when supported.
 - Record stable Resolve identifiers needed to make retries idempotent.
 
@@ -80,7 +80,8 @@ The orchestrator MUST verify tool results after consequential mutations. It MUST
 ### 8. Validate
 
 - Compare timeline duration and segment order against the edit plan.
-- Check for offline media, timeline gaps, flash frames, accidental overlaps, invalid crops, missing captions, and unused required attribution.
+- Check for offline media, timeline gaps, flash frames, accidental overlaps, invalid crops, and unused required attribution.
+- Validate requested subtitles separately. Record a warning and omit the SRT if validation fails.
 - Check audio synchronization, clipping, loudness, and obvious processing artifacts.
 - Review the full sequence using available transcript-, frame-, waveform-, and rendered-preview evidence.
 - Correct detected issues and rerun relevant checks.
@@ -96,7 +97,7 @@ The orchestrator MUST verify tool results after consequential mutations. It MUST
 ### 10. Deliver
 
 - Copy or link only final user-facing artifacts into `results/<job-id>/`.
-- Write the edit report, provenance report, final transcript, captions, and checksums.
+- Write the edit report, provenance report, final transcript, requested captions, and checksums.
 - Mark the manifest `delivered` only after all required files pass validation.
 - Respond with the result location, a short edit summary, and any non-blocking warnings.
 

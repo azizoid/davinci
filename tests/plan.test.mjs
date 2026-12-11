@@ -88,7 +88,9 @@ test("a removable uh also removes its preceding search pause", () => {
     projectName: "AI Edit - hesitation",
   });
   const fillerDecision = plan.decisionList.decisions.find((item) => item.reason_code === "non_semantic_filler");
-  assert.deepEqual(fillerDecision && { start_ms: fillerDecision.start_ms, end_ms: fillerDecision.end_ms }, { start_ms: 900, end_ms: 1200 });
+  assert.equal(fillerDecision.start_ms, 900);
+  assert.equal(fillerDecision.end_ms, 1200);
+  assert.deepEqual(plan.keptWords.map(({ id }) => id), ["word-1", "word-3"]);
 });
 
 test("filler removals expand to complete source frames", () => {
@@ -112,8 +114,9 @@ test("filler removals expand to complete source frames", () => {
     sourcePath: "/workspace/projects/test/raw/source.mov",
     projectName: "AI Edit - frame-safe",
   });
-  assert.equal(plan.editPlan.segments[0].source_end_frame, 27);
+  assert.equal(plan.editPlan.segments[0].source_end_frame, 28);
   assert.equal(plan.editPlan.segments[1].source_start_frame, 34);
+  assert.deepEqual(plan.keptWords.map(({ id }) => id), ["word-1", "word-3"]);
 });
 
 test("editorial view groups complete phrases on silence boundaries", () => {
@@ -200,4 +203,74 @@ test("heuristic editorial provider preserves the source and delegates only safe 
   assert.ok(plan.decisionList.editorial);
   assert.deepEqual(plan.editPlan.segments.map((clip) => [clip.source_start_frame, clip.source_end_frame]), [[0, 45], [171, 240]]);
   assert.match(buildSrt(quietOutlier, plan.editPlan, probe), /Today um we[\s\S]*start working\./u);
+});
+
+const fractionalProbe = {
+  format: { duration_s: 3.003 },
+  video: { fps: 30000 / 1001, fps_expression: "30000/1001", frames: 90 },
+  audio: { sample_rate: 48000 },
+};
+
+function compileExplicitRemoval(words, start_ms, end_ms, review_ranges = []) {
+  const transcript = { words };
+  const observations = buildObservations(transcript, fractionalProbe);
+  return buildEditPlan(transcript, observations, fractionalProbe, { jobId: "editorial-trim" }, {
+    keep_ranges: [{ start_ms: 0, end_ms: 3003 }],
+    remove_ranges: [{ start_ms, end_ms, phrase_ids: ["phrase-000001"], reason: "Test cleanup" }],
+    review_ranges,
+  });
+}
+
+test("skips a fractional-rate pause cut if no complete removable frame fits", () => {
+  const words = [
+    { id: "before", text: "Before.", start_s: 0, end_s: 1.01 },
+    { id: "after", text: "After.", start_s: 1.04, end_s: 3.003 },
+  ];
+  const plan = compileExplicitRemoval(words, 1010, 1040);
+  assert.deepEqual(plan.keptWords, words);
+  assert.deepEqual(plan.editPlan.segments.map((s) => [s.source_start_frame, s.source_end_frame]), [[0, 90]]);
+  assert.deepEqual(plan.removedIntervals, []);
+  assert.match(JSON.stringify(plan.decisionList.skipped_removals), /1010.*1040.*frame|frame.*1010.*1040/iu);
+});
+
+test("takes the one complete pause frame between the retained words", () => {
+  const words = [
+    { id: "before", text: "Before.", start_s: 0, end_s: 1.01 },
+    { id: "after", text: "After.", start_s: 1.07, end_s: 3.003 },
+  ];
+  const plan = compileExplicitRemoval(words, 1010, 1070);
+  assert.deepEqual(plan.keptWords, words);
+  assert.deepEqual(plan.editPlan.segments.map((s) => [s.source_start_frame, s.source_end_frame, s.timeline_start_frame]), [[0, 31, 0], [32, 90, 31]]);
+  const [cut] = plan.decisionList.decisions.filter(({ action }) => action === "remove");
+  assert.deepEqual([cut.start_frame, cut.end_frame], [31, 32]);
+  assert.equal(plan.editPlan.segments[1].audio_start_sample, 51251);
+});
+
+test("can remove a whole word with room around neighboring speech", () => {
+  const words = [
+    { id: "before", text: "Before.", start_s: 0, end_s: 0.4 },
+    { id: "filler", text: "Um", start_s: 1.01, end_s: 1.04 },
+    { id: "after", text: "After.", start_s: 2, end_s: 3.003 },
+  ];
+  const plan = compileExplicitRemoval(words, 1010, 1040);
+  assert.deepEqual(plan.keptWords.map(({ id }) => id), ["before", "after"]);
+  assert.deepEqual(plan.editPlan.segments.map((s) => [s.source_start_frame, s.source_end_frame]), [[0, 30], [32, 90]]);
+});
+
+test("preserves an authorized removal when it shares a frame with retained speech", () => {
+  const words = [
+    { id: "before", text: "Before", start_s: 0, end_s: 1.012 },
+    { id: "filler", text: "uh", start_s: 1.013, end_s: 1.08 },
+    { id: "after", text: "after.", start_s: 1.5, end_s: 3.003 },
+  ];
+  const plan = compileExplicitRemoval(words, 1013, 1080);
+  assert.deepEqual(plan.keptWords, words);
+  assert.deepEqual(plan.removedIntervals, []);
+});
+
+test("retains a whole word when review protects only an interior frame", () => {
+  const word = { id: "unclear", text: "Maybe.", start_s: 1.01, end_s: 1.4 };
+  const plan = compileExplicitRemoval([word], 1010, 1400, [{ start_ms: 1170, end_ms: 1175 }]);
+  assert.deepEqual(plan.keptWords, [word]);
+  assert.deepEqual(plan.removedIntervals, []);
 });

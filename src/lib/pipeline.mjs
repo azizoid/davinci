@@ -4,15 +4,15 @@ import { isDeepStrictEqual } from "node:util";
 
 import { alignedAudioFilter, ANALYSIS_SAMPLE_RATE, AUDIO_ANALYSIS_MANIFEST, createAudioAnalysisManifest, proveLegacyAudioMapping } from "./audio-alignment.mjs";
 import { measurePauseEvidence, writeAudioCutReviews } from "./audio-review.mjs";
-import { trackDeliveryChecks, verifyEditPlan, verifyFcpXml, verifyProjectExport, verifyRender, verifyResolveSnapshot, verifyReviewCoverage } from "./delivery-checks.mjs";
-import { buildEditorialView, createEditorialPlan } from "./editor.mjs";
+import { trackDeliveryChecks, verifyCaptions, verifyEditPlan, verifyFcpXml, verifyProjectExport, verifyRender, verifyResolveSnapshot, verifyReviewCoverage } from "./delivery-checks.mjs";
+import { buildEditorialView, createEditorialPlan, validateRanges } from "./editor.mjs";
 import { prepareEditMedia } from "./edit-media.mjs";
 import { createFcpXml } from "./fcpxml.mjs";
-import { buildEditPlan, buildObservations, buildPauseCandidates, buildSrt, upgradeEditPlan } from "./plan.mjs";
+import { buildEditPlan, buildObservations, buildPauseCandidates, buildSrt, pictureDurationSeconds, upgradeEditPlan } from "./plan.mjs";
 import { extractAnalysisAudio, probeAudioAlignment, probeMedia, probeVideoTiming, selectDialogueTrack } from "./probe.mjs";
 import { discoverMusicTrack, renderFinalMedia } from "./render.mjs";
 import { createResolveRequest, executeResolve } from "./resolve-client.mjs";
-import { ensureDir, fileExists, listFiles, sha256, slugify, writeJson } from "./runtime.mjs";
+import { ensureDir, fileExists, listFiles, sha256, slugify, writeJson, writeText } from "./runtime.mjs";
 import { normalizeTranscript, transcribeAudio } from "./transcribe.mjs";
 import { jobIdentifiers, jobWorkspace, publishJob, readJob, storeSource, verifyJobEditMedia, verifyJobSource } from "./workspace.mjs";
 
@@ -216,6 +216,12 @@ function validateMode(mode) {
   return mode;
 }
 
+function hostDataRoot(root) {
+  const hostRoot = root === "/video-data" ? process.env.HOST_PROJECT_ROOT : root;
+  if (!hostRoot) throw new Error("HOST_PROJECT_ROOT is required to create a Resolve-importable FCPXML file.");
+  return hostRoot;
+}
+
 export async function runEdit(root, options, projectRoot = root) {
   requireMediaRights();
   const mode = validateMode(options.resolveMode || process.env.RESOLVE_MODE || "fcpxml");
@@ -223,7 +229,7 @@ export async function runEdit(root, options, projectRoot = root) {
   if (!(await fileExists(source))) throw new Error(`Source file does not exist: ${source}`);
   const workspace = jobWorkspace(root, slugify(options.project || basename(source, extname(source))));
   const sourceRef = await storeSource(workspace, source);
-  const settings = { resolve_mode: mode, render_final: Boolean(options.renderFinal), dry_run: Boolean(options.dryRun) };
+  const settings = { resolve_mode: mode, render_final: Boolean(options.renderFinal), dry_run: Boolean(options.dryRun), captions: Boolean(options.captions) };
   const job = newJob(workspace, sourceRef, settings);
   return runJob(workspace, job, async () => {
     await checkpoint(workspace, job, "ingested");
@@ -248,7 +254,8 @@ export async function runReplan(root, options) {
   const previousJob = await readJob(previous);
   const source = await verifyJobSource(previous, previousJob.source);
   const workspace = jobWorkspace(root, previous.projectSlug);
-  const job = newJob(workspace, source, { resolve_mode: "fcpxml", render_final: false, dry_run: false }, previous.jobId);
+  const captions = options.captions ?? previousJob.settings?.captions ?? true;
+  const job = newJob(workspace, source, { resolve_mode: "fcpxml", render_final: false, dry_run: false, captions }, previous.jobId);
   return runJob(workspace, job, async () => {
     const previousTrack = previousJob.settings?.dialogue_track;
     if (previousTrack) job.settings.dialogue_track = previousTrack;
@@ -309,18 +316,51 @@ export async function runResume(root, options) {
         throw new Error("Could not verify the saved editing probe or source picture timing. Use replan to rebuild the edit.");
       }
     }
-    const editorialPlan = await readJson(editorialPath);
-    await checkSavedReviewCoverage(workspace, editorialPlan);
-    if (job.delivery) {
-      await finish(workspace, job);
-      return job.delivery;
-    }
+    const savedEditorial = await readJson(editorialPath);
     if (!pinned || !(await fileExists(join(workspace.analysisPath, AUDIO_ANALYSIS_MANIFEST)))) {
+      await checkSavedReviewCoverage(workspace, savedEditorial);
       throw new Error(`Job ${job.job_id} has historical analysis without a verified picture clock. Use replan to create a revision with verified alignment.`);
     }
     const prepared = await prepareJobMedia(workspace, job, { pinned });
     const media = await describeAnalysisMedia(workspace, job, prepared);
-    return deliver(root, workspace, job, await loadAnalysis(workspace, media), editorialPlan, options.resolve);
+    const analysis = await loadAnalysis(workspace, media);
+    const { transcript, observations, probe, sourceTiming } = analysis;
+    let editorial;
+    try {
+      const { phrases } = buildEditorialView(transcript, observations);
+      editorial = validateRanges(savedEditorial, Math.ceil(pictureDurationSeconds(probe) * 1000), phrases);
+    } catch (error) {
+      throw new Error(`Saved editorial plan is invalid: ${error.message} Use replan to create a new revision from the saved analysis.`, { cause: error });
+    }
+    if (job.delivery) {
+      const editPlan = upgradeEditPlan(await readJson(join(workspace.planPath, "edit-plan.json")));
+      if (editPlan.plan_id !== job.job_id) throw new Error("Saved edit plan belongs to a different job.");
+      const reportPath = join(workspace.jobPath, "validation", "qc-report.json");
+      const previous = (await fileExists(reportPath)) ? await readJson(reportPath) : null;
+      const checks = trackDeliveryChecks(reportPath, job.job_id, previous);
+      const timing = await checks.check("edit_plan", () => verifyEditPlan(editPlan, probe, sourceTiming, transcript));
+      await checks.check("review_coverage", () => verifyReviewCoverage(editPlan, [...(editPlan.review_ranges || []), ...(editorial.review_ranges || [])], probe));
+      const captions = await checkCaptionExport(workspace, job, checks, transcript, editPlan, probe, false);
+      const { outputPath } = workspace;
+      const hostSourcePath = join(hostDataRoot(root), "projects", workspace.projectSlug, job.edit_media.path);
+      const timelinePath = join(outputPath, "resolve", "timeline.fcpxml");
+      await checks.check("fcpxml_handoff", () => verifyFcpXml(timelinePath, editPlan, hostSourcePath, timing.frames));
+      const mode = validateMode(job.settings.resolve_mode);
+      if (!job.settings.dry_run && mode === "bridge") {
+        const request = createResolveRequest(editPlan, jobIdentifiers(workspace, job.edit_media), job.settings.render_final);
+        const exportPath = join(outputPath, "resolve", basename(request.target.project_export_path));
+        await checks.check("resolve_project_export", () => verifyProjectExport(exportPath));
+      }
+      if (!job.settings.dry_run && job.settings.render_final) {
+        const renderCheck = mode === "bridge" ? "resolve_render" : "preview_render";
+        await checks.check(renderCheck, () => verifyRender(join(outputPath, "final.mp4"), timing));
+      }
+      await checks.finish();
+      await writeDelivery(workspace, job.delivery, captions);
+      await finish(workspace, job);
+      return job.delivery;
+    }
+    return deliver(root, workspace, job, analysis, editorial, options.resolve);
   });
 }
 
@@ -338,15 +378,15 @@ async function deliver(root, workspace, job, { transcript, observations, probe, 
   const mode = validateMode(settings.resolve_mode);
   const editMedia = job.edit_media || job.source;
   const identifiers = jobIdentifiers(workspace, editMedia);
-  const hostRoot = root === "/video-data" ? process.env.HOST_PROJECT_ROOT : root;
-  if (!hostRoot) throw new Error("HOST_PROJECT_ROOT is required to create a Resolve-importable FCPXML file.");
+  const hostRoot = hostDataRoot(root);
   const hostSourcePath = join(hostRoot, "projects", workspace.projectSlug, editMedia.path);
   const hostOutputPath = join(hostRoot, "projects", workspace.projectSlug, workspace.editPath);
   const checks = trackDeliveryChecks(join(workspace.jobPath, "validation", "qc-report.json"), job.job_id);
 
   const editPlanPath = join(planPath, "edit-plan.json");
   let editPlan;
-  if (await fileExists(editPlanPath)) {
+  const hasSavedAssembly = await fileExists(editPlanPath);
+  if (hasSavedAssembly) {
     editPlan = upgradeEditPlan(await readJson(editPlanPath));
     if (editPlan.plan_id !== job.job_id) throw new Error("Saved edit plan belongs to a different job.");
   } else {
@@ -354,10 +394,10 @@ async function deliver(root, workspace, job, { transcript, observations, probe, 
     editPlan = compiled.editPlan;
     await writeJson(join(planPath, "edit-decision-list.json"), compiled.decisionList);
   }
-  const timing = await checks.check("edit_plan", () => verifyEditPlan(editPlan, probe, sourceTiming));
+  const timing = await checks.check("edit_plan", () => verifyEditPlan(editPlan, probe, sourceTiming, transcript));
   const reviewRanges = [...(editPlan.review_ranges || []), ...(editorialPlan.review_ranges || [])];
   await checks.check("review_coverage", () => verifyReviewCoverage(editPlan, reviewRanges, probe));
-  await writeJson(editPlanPath, editPlan);
+  if (!hasSavedAssembly) await writeJson(editPlanPath, editPlan);
   await writeFile(join(analysisPath, "editorial-view.md"), buildEditorialView(transcript, observations).markdown, "utf8");
   const audioPath = join(analysisPath, "audio.wav");
   if (await fileExists(audioPath)) {
@@ -368,7 +408,7 @@ async function deliver(root, workspace, job, { transcript, observations, probe, 
 
   await ensureDir(join(outputPath, "resolve"));
   await writeJson(join(outputPath, "chapters.json"), { schema_version: "1.0", chapters: editPlan.chapters });
-  await writeFile(join(outputPath, "captions.srt"), buildSrt(transcript, editPlan, probe), "utf8");
+  const captions = await checkCaptionExport(workspace, job, checks, transcript, editPlan, probe, true);
   const timelinePath = join(outputPath, "resolve", "timeline.fcpxml");
   await writeFile(timelinePath, createFcpXml(editPlan, probe, { hostSourcePath, projectName: identifiers.projectName }), "utf8");
   await checkpoint(workspace, job, "planned");
@@ -382,7 +422,6 @@ async function deliver(root, workspace, job, { transcript, observations, probe, 
     fcpxml_path: join(hostOutputPath, "resolve", "timeline.fcpxml"),
     treatments: { fcpxml: { framing: "planned", chapter_markers: editPlan.chapters.length } },
   };
-  const outputs = ["captions.srt", "chapters.json", "resolve/timeline.fcpxml"];
   if (!settings.dry_run && mode === "bridge") {
     const bridgeUrl = bridgeOverride || process.env.RESOLVE_BRIDGE_URL;
     if (!bridgeUrl) throw new Error("RESOLVE_BRIDGE_URL is required for bridge mode.");
@@ -401,7 +440,6 @@ async function deliver(root, workspace, job, { transcript, observations, probe, 
     await checkpoint(workspace, job, "timeline_verified");
     delivery.status = "resolve_timeline_verified";
     delivery.project_export_path = join(hostOutputPath, exportFile);
-    outputs.push(exportFile);
     delivery.treatments.bridge = result.treatments;
     if (settings.render_final) {
       await checkpoint(workspace, job, "rendered");
@@ -409,7 +447,6 @@ async function deliver(root, workspace, job, { transcript, observations, probe, 
       await checkpoint(workspace, job, "render_verified");
       delivery.status = "resolve_render_verified";
       delivery.render_path = join(hostOutputPath, "final.mp4");
-      outputs.push("final.mp4");
     }
     if (result.voice_isolation?.message) console.warn(`[${job.job_id}] ${result.voice_isolation.message}`);
   } else if (!settings.dry_run && settings.render_final) {
@@ -432,15 +469,42 @@ async function deliver(root, workspace, job, { transcript, observations, probe, 
     await checkpoint(workspace, job, "render_verified");
     delivery.status = "preview_verified";
     delivery.render_path = join(hostOutputPath, "final.mp4");
-    outputs.push("final.mp4");
   }
 
   await checks.finish();
-  const { job_id, status, treatments } = delivery;
-  await writeJson(join(outputPath, "delivery.json"), { schema_version: "1.0", job_id, mode, status, outputs, treatments });
+  await writeDelivery(workspace, delivery, captions);
   job.delivery = delivery;
   await finish(workspace, job);
   return delivery;
+}
+
+async function checkCaptionExport(workspace, job, checks, transcript, editPlan, probe, createIfMissing) {
+  // Jobs written before the captions option always requested the sidecar.
+  if (job.settings.captions === false) return null;
+  const path = join(workspace.outputPath, "captions.srt");
+  return checks.check("captions", async () => {
+    if (createIfMissing && !(await fileExists(path))) {
+      await writeText(path, buildSrt(transcript, editPlan, probe));
+    }
+    return verifyCaptions(path, transcript, editPlan, probe);
+  }, { optional: true });
+}
+
+async function writeDelivery(workspace, delivery, captions) {
+  const { job_id, mode, status, treatments } = delivery;
+  const outputs = ["chapters.json", "resolve/timeline.fcpxml"];
+  if (captions?.warning) {
+    delivery.warnings = [`Caption export skipped: ${captions.warning}`];
+  } else {
+    delete delivery.warnings;
+    if (captions) outputs.push("captions.srt");
+  }
+  if (delivery.project_export_path) outputs.push(`resolve/${basename(delivery.project_export_path)}`);
+  if (delivery.render_path) outputs.push("final.mp4");
+  await writeJson(join(workspace.outputPath, "delivery.json"), {
+    schema_version: "1.0", job_id, mode, status, outputs, treatments,
+    ...(delivery.warnings && { warnings: delivery.warnings }),
+  });
 }
 
 async function finish(workspace, job) {

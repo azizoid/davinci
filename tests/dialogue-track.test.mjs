@@ -96,6 +96,29 @@ async function tone(path) {
   return frequencies[Math.floor(frequencies.length / 2)] || 0;
 }
 
+test("the CLI opts into captions and revisions inherit the parent setting", { skip: !mediaAvailable }, async (t) => {
+  const inputs = await fixture(t);
+  for (const [argumentsForEdit, captions] of [[[], false], [["--captions"], true]]) {
+    const { stdout } = await edit(inputs, argumentsForEdit);
+    const jobId = stdout.match(/\[([^\]]+)\] delivery status/u)[1];
+    const { manifest, project } = await currentJob(inputs.root, jobId);
+    assert.equal(manifest.settings.captions, captions);
+    const revision = await run(process.execPath, [cli, "replan", "--project", "source", "--job", jobId],
+      { env: { ...env, DAVINCHI_DATA_DIR: inputs.root } });
+    const revisionId = revision.stdout.match(/\[([^\]]+)\] delivery status/u)[1];
+    const { manifest: revised } = await currentJob(inputs.root, revisionId);
+    assert.equal(revised.settings.captions, captions);
+    for (const id of [jobId, revisionId]) {
+      const outputPath = join(project, "edits", id);
+      const output = JSON.parse(await readFile(join(outputPath, "delivery.json"), "utf8"));
+      const path = join(outputPath, "captions.srt");
+      assert.equal(output.outputs.includes("captions.srt"), captions);
+      if (captions) assert.match(await readFile(path, "utf8"), /-->/u);
+      else await assert.rejects(readFile(path), { code: "ENOENT" });
+    }
+  }
+});
+
 test("renders the same frequency sent for transcription", { skip: !mediaAvailable }, async (t) => {
   const inputs = await fixture(t);
   await edit(inputs, ["--render-final"]);

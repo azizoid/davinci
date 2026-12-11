@@ -4,21 +4,34 @@ import { pathToFileURL } from "node:url";
 import { sourceFrameCount, sourceRangeToFrames } from "./plan.mjs";
 import { probeMedia } from "./probe.mjs";
 import { parseRational, writeJson } from "./runtime.mjs";
+import { assertWholeWords, classifySourceWords } from "./word-safe.mjs";
 
-export function trackDeliveryChecks(reportPath, jobId) {
-  const report = { schema_version: "1.0", job_id: jobId, status: "pending", checks: [] };
+export function trackDeliveryChecks(reportPath, jobId, previous) {
+  const priorChecks = previous?.job_id === jobId && Array.isArray(previous.checks) ? previous.checks : [];
+  const report = { schema_version: "1.0", job_id: jobId, status: "pending", checks: [...priorChecks] };
+  const record = (entry) => {
+    const index = report.checks.findIndex(({ name }) => name === entry.name);
+    if (index >= 0) report.checks[index] = entry;
+    else report.checks.push(entry);
+  };
   return {
-    async check(name, verify) {
+    async check(name, verify, { optional = false } = {}) {
       let details;
       try {
         details = await verify();
       } catch (error) {
+        const message = error.message.slice(0, 500);
+        if (optional) {
+          record({ name, status: "warning", message });
+          await writeJson(reportPath, report);
+          return { warning: message };
+        }
         report.status = "failed";
-        report.checks.push({ name, status: "failed", message: error.message.slice(0, 500) });
+        record({ name, status: "failed", message });
         await writeJson(reportPath, report);
         throw error;
       }
-      report.checks.push({ name, status: "passed", ...details });
+      record({ name, status: "passed", ...details });
       await writeJson(reportPath, report);
       return details;
     },
@@ -29,7 +42,7 @@ export function trackDeliveryChecks(reportPath, jobId) {
   };
 }
 
-export function verifyEditPlan(plan, probe, sourceTiming) {
+export function verifyEditPlan(plan, probe, sourceTiming, transcript) {
   const rate = plan.timeline_timebase;
   const fps = parseRational(rate);
   const frameLimit = sourceFrameCount(probe);
@@ -82,6 +95,7 @@ export function verifyEditPlan(plan, probe, sourceTiming) {
       throw new Error(`Chapter is outside its planned clip: ${chapter.title}.`);
     }
   }
+  if (transcript) assertWholeWords(classifySourceWords(transcript, plan, probe));
   const coversWholePicture = Boolean(sourceTiming && pictureIsContinuous && Math.abs(previousRequestedEnd - duration) <= 0.001);
   if (coversWholePicture && Math.abs(timelineFrames / fps - duration) > frameTolerance) {
     throw new Error("The keep-all timeline does not cover the original picture within one frame.");
@@ -110,6 +124,69 @@ export function verifyReviewCoverage(plan, reviewRanges, probe) {
     }
   }
   return { review_ranges: uniqueRanges.size };
+}
+
+function srtTimeMs(timestamp) {
+  const match = timestamp?.match(/^(\d{2,}):([0-5]\d):([0-5]\d),(\d{3})$/u);
+  if (!match) return NaN;
+  const [hours, minutes, seconds, millis] = match.slice(1).map(Number);
+  return ((hours * 60 + minutes) * 60 + seconds) * 1000 + millis;
+}
+
+export async function verifyCaptions(srtPath, transcript, editPlan, probe) {
+  const classified = classifySourceWords(transcript, editPlan, probe);
+  assertWholeWords(classified);
+  const retained = classified.filter(({ status }) => status === "kept");
+  const content = (await readFile(srtPath, "utf8")).replaceAll("\r\n", "\n").trim();
+  const cues = content ? content.split(/\n(?:[ \t]*\n)+/u) : [];
+  const fps = parseRational(editPlan.timeline_timebase || probe.video.fps_expression) || probe.video.fps;
+  const frameMs = 1000 / fps;
+  const final = editPlan.segments.at(-1);
+  const outputFrames = final ? final.timeline_start_frame + final.source_end_frame - final.source_start_frame : 0;
+  const durationMs = Math.round(outputFrames * frameMs);
+  // SRT uses whole milliseconds, so include the rounding of one frame's duration.
+  const toleranceMs = Math.ceil(frameMs);
+  let previousEnd = 0;
+  let wordIndex = 0;
+  for (const [cueIndex, cue] of cues.entries()) {
+    const [number, timing, ...lines] = cue.split("\n");
+    const [startTime, endTime, ...extraTimes] = timing?.trim().split(/\s+-->\s+/u) || [];
+    const start = srtTimeMs(startTime);
+    const end = srtTimeMs(endTime);
+    if (number.trim() !== String(cueIndex + 1) || extraTimes.length || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)
+      || start < previousEnd || end <= start || end > durationMs) {
+      throw new Error(`Caption cue ${cueIndex + 1} has invalid time or ordering.`);
+    }
+    previousEnd = end;
+
+    const text = lines.join(" ").trim();
+    if (!text) throw new Error(`Caption cue ${cueIndex + 1} has no text.`);
+    const terms = text.split(/\s+/u);
+    const first = retained[wordIndex];
+    let last;
+    let latestEndFrame = 0;
+    let termIndex = 0;
+    while (termIndex < terms.length) {
+      const match = retained[wordIndex];
+      if (!match) throw new Error(`Caption cue ${cueIndex + 1} contains unexpected text: ${terms[termIndex]}.`);
+      const expected = match.word.text.trim().split(/\s+/u);
+      if (expected.some((term, offset) => term !== terms[termIndex + offset])) {
+        throw new Error(`Caption cue ${cueIndex + 1} differs from source word ${match.word.id} (${match.word.text}).`);
+      }
+      last = match;
+      latestEndFrame = Math.max(latestEndFrame, match.end_frame);
+      wordIndex++;
+      termIndex += expected.length;
+    }
+    if (Math.abs(start - Math.round(first.start_frame * frameMs)) > toleranceMs
+      || Math.abs(end - Math.round(latestEndFrame * frameMs)) > toleranceMs) {
+      throw new Error(`Caption cue ${cueIndex + 1} times differ from source words ${first.word.id}–${last.word.id}.`);
+    }
+  }
+  if (wordIndex < retained.length) {
+    throw new Error(`Caption file ends before retained source word ${retained[wordIndex].word.id}.`);
+  }
+  return { words: retained.length, cues: cues.length };
 }
 
 // The serializer writes a restricted FCPXML layout. Check the actual file's media URL and clip timing.
