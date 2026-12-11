@@ -8,7 +8,7 @@ import * as checks from "../src/lib/delivery-checks.mjs";
 import { verifyEditPlan, verifyFcpXml, verifyResolveSnapshot } from "../src/lib/delivery-checks.mjs";
 import { createFcpXml } from "../src/lib/fcpxml.mjs";
 import { runResume } from "../src/lib/pipeline.mjs";
-import { buildSrt } from "../src/lib/plan.mjs";
+import { buildEditPlan, buildObservations, buildSrt } from "../src/lib/plan.mjs";
 import { writeJson } from "../src/lib/runtime.mjs";
 import { makeVerifiedJob, verifiedJobOptions } from "./verified-job-fixture.mjs";
 
@@ -28,6 +28,26 @@ test("delivery checks reject invalid source bounds and timeline gaps", () => {
   const gap = { ...plan, segments: [segments[0], { ...segments[1], timeline_start_frame: 91 }] };
   assert.throws(() => verifyEditPlan(outOfBounds, probe), /invalid frame range/u);
   assert.throws(() => verifyEditPlan(gap, probe), /timeline offset/u);
+});
+
+test("accepts rounded milliseconds at the exact one-frame picture-duration limit", () => {
+  for (const [frames, endMs] of [[29, 968], [31, 1034]]) {
+    const media = {
+      format: { duration_s: frames / fps },
+      video: { fps, fps_expression: rate, frames },
+      audio: { sample_rate: 48000 },
+    };
+    const transcript = { words: [] };
+    const { editPlan } = buildEditPlan(transcript, buildObservations(transcript, media), media, { jobId: "rounded-boundary" });
+    const timing = { duration_s: (frames - 1) / fps };
+    assert.equal(editPlan.segments[0].source_end_ms, endMs);
+    const checked = verifyEditPlan(editPlan, media, timing);
+    assert.equal(checked.frames, frames);
+    assert.equal(checked.covers_whole_picture, true);
+    assert.throws(() => verifyEditPlan(editPlan, media, { duration_s: timing.duration_s - 0.0001 }), /more than one frame/u);
+    editPlan.segments[0].source_end_ms = endMs + 1;
+    assert.throws(() => verifyEditPlan(editPlan, media, timing), /not represented within one frame/u);
+  }
 });
 
 test("FCPXML check reads the written file and catches clip timing drift", async (t) => {

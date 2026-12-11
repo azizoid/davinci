@@ -72,8 +72,9 @@ export function verifyEditPlan(plan, probe, sourceTiming, transcript) {
       const { source_start_ms: requestedStart, source_end_ms: requestedEnd } = segment;
       const requestedStartSeconds = requestedStart / 1000;
       const requestedEndSeconds = Math.min(requestedEnd / 1000, duration);
+      // Allow millisecond serialization to round outward; exact frame checks still enforce the one-frame limit.
       if (!Number.isFinite(requestedStart) || !Number.isFinite(requestedEnd) || requestedStart < 0
-        || requestedEnd / 1000 > duration + frameTolerance || requestedEndSeconds <= requestedStartSeconds
+        || requestedEnd / 1000 > duration + frameTolerance + 0.0005 || requestedEndSeconds <= requestedStartSeconds
         || Math.abs(start / fps - requestedStartSeconds) > frameTolerance
         || Math.abs(end / fps - requestedEndSeconds) > frameTolerance) {
         throw new Error(`The requested picture range in ${segment.segment_id} is not represented within one frame. Use replan to rebuild the edit.`);

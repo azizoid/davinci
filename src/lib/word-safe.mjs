@@ -2,6 +2,11 @@ import { parseRational } from "./runtime.mjs";
 
 const FRAME_EPSILON = 1e-7;
 
+export function wordMilliseconds({ start_s, end_s }) {
+  const start_ms = Math.round(start_s * 1000);
+  return { start_ms, end_ms: Math.max(start_ms + 1, Math.round(end_s * 1000)) };
+}
+
 function wordFrames(word, fps) {
   const start_frame = Math.floor(word.start_s * fps + FRAME_EPSILON);
   return {
@@ -51,10 +56,11 @@ export function wordSafeRemovalFrames(proposals, reviewFrames, transcript, fps, 
     let { start_frame, end_frame } = proposal;
     if (proposal.reason_code === "excessive_dead_air") return { start_frame, end_frame };
     for (const timing of words) {
-      const { id, start_s, end_s } = timing.word;
+      const { id } = timing.word;
       if (proposal.removable_word_ids && !proposal.removable_word_ids.includes(id)) continue;
-      if (proposal.start_ms > start_s * 1000 + FRAME_EPSILON || proposal.end_ms < end_s * 1000 - FRAME_EPSILON
-        || start_s * 1000 >= proposal.end_ms) continue;
+      const { start_ms: startMs, end_ms: endMs } = wordMilliseconds(timing.word);
+      // Authorization uses the token timestamps shown to the editor; frame protection uses exact source timing.
+      if (proposal.start_ms > startMs || proposal.end_ms < endMs) continue;
       timing.removable = true;
       start_frame = Math.min(start_frame, timing.start_frame);
       end_frame = Math.max(end_frame, timing.end_frame);

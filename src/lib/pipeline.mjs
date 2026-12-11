@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { copyFile, mkdir, readFile, rmdir, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -102,15 +103,14 @@ async function describeAnalysisMedia(workspace, job, { probe, sourceTiming }) {
   };
 }
 
-async function buildPauseObservations(workspace, transcript, probe, alignment) {
-  const evidence = await measurePauseEvidence(join(workspace.analysisPath, "audio.wav"), buildPauseCandidates(transcript), alignment);
-  return buildObservations(transcript, probe, evidence);
-}
-
-async function analysisFromRaw(raw, { probe, alignment, sourceTiming }, manifest, workspace) {
+async function analysisFromRaw(raw, media, manifest, workspace) {
+  const { probe, alignment, sourceTiming } = media;
   const duration = Math.min(sourceTiming.duration_s, alignment.picture_duration_s);
   const transcript = normalizeTranscript(raw, { origin: manifest.raw_transcript_origin_s, duration });
-  return { transcript, probe, alignment, manifest, sourceTiming, observations: await buildPauseObservations(workspace, transcript, probe, manifest) };
+  const evidence = await measurePauseEvidence(
+    join(workspace.analysisPath, "audio.wav"), buildPauseCandidates(transcript), manifest, media,
+  );
+  return { transcript, probe, alignment, manifest, sourceTiming, observations: buildObservations(transcript, probe, evidence) };
 }
 
 async function makeAnalysisManifest(workspace, media, transform, origin) {
@@ -122,9 +122,18 @@ async function makeAnalysisManifest(workspace, media, transform, origin) {
   };
 }
 
-async function loadAnalysis(workspace, media, manifest) {
-  const path = workspace.analysisPath;
-  manifest ??= await readJson(join(path, AUDIO_ANALYSIS_MANIFEST));
+async function loadAnalysis(workspace, media, cachedWorkspace, cachedJob) {
+  const saved = await readFile(join(cachedWorkspace.analysisPath, AUDIO_ANALYSIS_MANIFEST));
+  const expectedHash = cachedJob.audio_analysis_manifest_sha256;
+  if (expectedHash != null && createHash("sha256").update(saved).digest("hex") !== expectedHash) {
+    throw new Error("The audio analysis manifest differs from the saved job. Use replan to rebuild the analysis.");
+  }
+  const manifest = JSON.parse(saved);
+  if (cachedWorkspace.analysisPath !== workspace.analysisPath) {
+    for (const name of ["transcript.raw.json", "audio.wav"]) {
+      await copyFile(join(cachedWorkspace.analysisPath, name), join(workspace.analysisPath, name));
+    }
+  }
   const transform = alignedAudioFilter(media.alignment, ANALYSIS_SAMPLE_RATE);
   const origin = manifest.raw_transcript_origin_s;
   const roundedOffset = (transform.applied_pad_samples - transform.applied_trim_samples) / ANALYSIS_SAMPLE_RATE;
@@ -132,7 +141,16 @@ async function loadAnalysis(workspace, media, manifest) {
   if (!isDeepStrictEqual(manifest, await makeAnalysisManifest(workspace, media, transform, origin))) {
     throw new Error("Saved audio analysis manifest or WAV does not match the verified media.");
   }
-  return analysisFromRaw(await readJson(join(path, "transcript.raw.json")), media, manifest, workspace);
+  const raw = await readJson(join(workspace.analysisPath, "transcript.raw.json"));
+  const analysis = await analysisFromRaw(raw, media, manifest, workspace);
+  // Jobs written before manifest pinning saved the normalized words and events separately.
+  if (expectedHash == null) {
+    const savedTranscript = await readJson(join(cachedWorkspace.analysisPath, "transcript.normalized.json"));
+    if (!isDeepStrictEqual(analysis.transcript, savedTranscript)) {
+      throw new Error("The audio analysis manifest disagrees with the saved transcript timing. Use replan to rebuild the analysis.");
+    }
+  }
+  return analysis;
 }
 
 async function saveAnalysis(workspace, job, { transcript, probe, observations, sourceTiming, manifest }) {
@@ -145,7 +163,9 @@ async function saveAnalysis(workspace, job, { transcript, probe, observations, s
   await writeJson(join(workspace.analysisPath, "transcript.normalized.json"), transcript);
   await writeJson(join(workspace.analysisPath, "word-timeline.json"), buildWordTimeline(transcript));
   await writeJson(join(workspace.analysisPath, "observations.json"), observations);
-  await writeJson(join(workspace.analysisPath, AUDIO_ANALYSIS_MANIFEST), manifest);
+  const manifestPath = join(workspace.analysisPath, AUDIO_ANALYSIS_MANIFEST);
+  await writeJson(manifestPath, manifest);
+  job.audio_analysis_manifest_sha256 = await sha256(manifestPath);
 }
 
 async function createAnalysis(workspace, media, options, originalPath) {
@@ -161,11 +181,8 @@ async function createAnalysis(workspace, media, options, originalPath) {
 async function reuseAnalysis(previous, previousJob, workspace, job, media) {
   await ensureDir(workspace.analysisPath);
   const previousManifest = join(previous.analysisPath, AUDIO_ANALYSIS_MANIFEST);
-  if (await fileExists(previousManifest)) {
-    for (const name of ["transcript.raw.json", "audio.wav"]) {
-      await copyFile(join(previous.analysisPath, name), join(workspace.analysisPath, name));
-    }
-    return loadAnalysis(workspace, media, await readJson(previousManifest));
+  if (previousJob.audio_analysis_manifest_sha256 != null || await fileExists(previousManifest)) {
+    return loadAnalysis(workspace, media, previous, previousJob);
   }
 
   const legacyMedia = previousJob.edit_media;
@@ -323,7 +340,7 @@ export async function runResume(root, options) {
     }
     const prepared = await prepareJobMedia(workspace, job, { pinned });
     const media = await describeAnalysisMedia(workspace, job, prepared);
-    const analysis = await loadAnalysis(workspace, media);
+    const analysis = await loadAnalysis(workspace, media, workspace, job);
     const { transcript, observations, probe, sourceTiming } = analysis;
     let editorial;
     try {

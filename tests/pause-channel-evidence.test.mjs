@@ -1,0 +1,160 @@
+import assert from "node:assert/strict";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import { createAudioAnalysisManifest } from "../src/lib/audio-alignment.mjs";
+import { measurePauseEvidence } from "../src/lib/audio-review.mjs";
+import { runEdit } from "../src/lib/pipeline.mjs";
+import { buildEditPlan, buildObservations, buildPauseCandidates } from "../src/lib/plan.mjs";
+import { extractAnalysisAudio, probeAudioAlignment, probeMedia, selectDialogueTrack } from "../src/lib/probe.mjs";
+import { run, writeJson } from "../src/lib/runtime.mjs";
+import { jobWorkspace } from "../src/lib/workspace.mjs";
+import { normalizeTranscript } from "../src/lib/transcribe.mjs";
+
+const transcript = normalizeTranscript({ words: [
+  { type: "word", text: "Before.", start: 0, end: 1 },
+  { type: "word", text: "After.", start: 6, end: 7 },
+] });
+
+async function fixture(t, { signal = true, selectedOrdinal = 0, delayed = false, channels = 2 } = {}) {
+  const directory = await mkdtemp(join(tmpdir(), "pause-channels-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const editPath = join(directory, "source.mov");
+  const audioPath = join(directory, "analysis.wav");
+  const tone = "0.2*sin(2*PI*440*t)*between(t,2,4)";
+  const expressions = Array.from({ length: channels }, (_, index) => !signal || index > 1 ? "0" : `${index ? "-" : ""}${tone}`).join("|");
+  try {
+    await run("ffmpeg", [
+      "-v", "error", "-f", "lavfi", "-i", "color=size=160x90:rate=25:duration=8",
+      ...(delayed ? ["-itsoffset", "1"] : []),
+      "-f", "lavfi", "-i", `aevalsrc='${expressions}':s=16000:d=7:c=${channels === 2 ? "stereo" : "5.1"}`,
+      "-f", "lavfi", "-i", "anullsrc=r=16000:cl=stereo:d=8",
+      "-map", "0:v", "-map", "1:a", "-map", "2:a",
+      "-c:v", "libx264", "-threads", "1", "-c:a", "pcm_s16le", editPath,
+    ]);
+  } catch (error) {
+    if (error.cause?.code !== "ENOENT") throw error;
+    t.skip("FFmpeg is required for channel-preserving pause evidence.");
+    return;
+  }
+  const probe = await probeMedia(editPath);
+  probe.audio = selectDialogueTrack(probe.audio_streams, selectedOrdinal);
+  const alignment = await probeAudioAlignment(editPath, probe.video.stream_index, probe.audio.stream_index);
+  const transform = await extractAnalysisAudio(editPath, audioPath, probe.audio.stream_index, alignment);
+  const manifest = await createAudioAnalysisManifest(audioPath, { source: {}, editMedia: {}, alignment, transform });
+  return { directory, audioPath, manifest, media: { editPath, probe, alignment } };
+}
+
+async function observe(t, options) {
+  const data = await fixture(t, options);
+  if (!data) return;
+  const candidates = buildPauseCandidates(transcript);
+  const evidence = await measurePauseEvidence(data.audioPath, candidates, data.manifest, data.media);
+  const observations = buildObservations(transcript, data.media.probe, evidence);
+  const result = buildEditPlan(transcript, observations, data.media.probe, { jobId: "channel-evidence" });
+  return { ...data, evidence, observations, result };
+}
+
+test("keeps opposite-phase stereo reactions cancelled in the transcription WAV", async (t) => {
+  const data = await observe(t);
+  if (!data) return;
+  const [mono] = await measurePauseEvidence(data.audioPath, buildPauseCandidates(transcript), data.manifest, { probe: { audio: { channels: 1 } } });
+  assert.equal(mono.peak_level_dbfs, null, "fixture must cancel in mono");
+  const gap = data.observations.observations.find((item) => item.types.includes("pause_candidate"));
+  assert.equal(gap.pause_evidence.clock_verified, true);
+  assert.deepEqual(gap.protection_reasons, ["audible_activity"]);
+  assert.deepEqual(data.result.removedIntervals, []);
+
+  const mockTranscript = join(data.directory, "transcript.json");
+  await writeJson(mockTranscript, { words: transcript.words.map((word) => ({
+    type: "word", text: word.text, start: word.start_s, end: word.end_s,
+  })) });
+  const settings = { EDITOR_PROVIDER: "heuristic", WORKSPACE_RIGHTS_ATTESTED: "true" };
+  const saved = new Map(Object.keys(settings).map((key) => [key, process.env[key]]));
+  let edited;
+  try {
+    Object.assign(process.env, settings);
+    edited = await runEdit(data.directory, {
+      source: data.media.editPath, project: "stereo-pause", dryRun: true,
+      transcriber: "mock", mockTranscript, resolveMode: "fcpxml",
+    });
+  } finally {
+    for (const [key, value] of saved) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+  const workspace = jobWorkspace(data.directory, "stereo-pause", edited.job_id);
+  const savedObservations = JSON.parse(await readFile(join(workspace.analysisPath, "observations.json"), "utf8"));
+  const savedGap = savedObservations.observations.find((item) => item.types.includes("pause_candidate"));
+  assert.equal(savedGap.pause_evidence.clock_verified, true);
+  assert.deepEqual(savedGap.protection_reasons, ["audible_activity"]);
+  const editPlan = JSON.parse(await readFile(join(workspace.planPath, "edit-plan.json"), "utf8"));
+  const gapFrames = editPlan.segments.reduce((count, segment) => count + Math.max(0,
+    Math.min(150, segment.source_end_frame) - Math.max(25, segment.source_start_frame)), 0);
+  assert.equal(gapFrames, 125);
+});
+
+test("detects channel activity in a multichannel PCM WAV extensible stream", async (t) => {
+  const data = await observe(t, { channels: 6 });
+  if (!data) return;
+  assert.equal(data.media.probe.audio.channels, 6);
+  assert.equal(data.evidence[0].clock_verified, true);
+  assert.ok(data.evidence[0].activity_windows.length > 0);
+  assert.deepEqual(data.result.removedIntervals, []);
+});
+
+test("still shortens verified true stereo silence", async (t) => {
+  const data = await observe(t, { signal: false });
+  if (!data) return;
+  assert.equal(data.evidence[0].clock_verified, true);
+  assert.deepEqual(data.evidence[0].activity_windows, []);
+  assert.ok(data.result.removedIntervals.some((range) => range.start_ms > 1000 && range.end_ms < 6000));
+});
+
+test("measures only the selected dialogue stream", async (t) => {
+  const data = await observe(t, { selectedOrdinal: 1 });
+  if (!data) return;
+  assert.equal(data.evidence[0].clock_verified, true);
+  assert.deepEqual(data.evidence[0].activity_windows, []);
+  assert.ok(data.result.removedIntervals.length > 0);
+});
+
+test("keeps the channel evidence on the first displayed video frame clock", async (t) => {
+  const data = await observe(t, { delayed: true });
+  if (!data) return;
+  assert.equal(data.evidence[0].clock_verified, true);
+  const windows = data.evidence[0].activity_windows;
+  assert.ok(windows.length > 0);
+  assert.equal(windows[0].start_ms, 3000);
+  assert.equal(windows.at(-1).end_ms, 5000);
+});
+
+test("protects stereo gaps when extraction or matching timing cannot be verified", async (t) => {
+  const data = await fixture(t);
+  if (!data) return;
+  const candidates = buildPauseCandidates(transcript);
+  for (const media of [
+    undefined,
+    { ...data.media, probe: { ...data.media.probe, audio: { ...data.media.probe.audio, channels: 0 } } },
+    { ...data.media, editPath: `${data.media.editPath}.missing` },
+    { ...data.media, alignment: { ...data.media.alignment, audio_stream_index: 2 } },
+    { ...data.media, alignment: { ...data.media.alignment, video_start: { pts: "1", time_base: "1/25" } } },
+  ]) {
+    const [evidence] = await measurePauseEvidence(data.audioPath, candidates, data.manifest, media);
+    assert.equal(evidence.clock_verified, false);
+    assert.deepEqual(evidence.activity_windows, []);
+  }
+});
+
+test("protects gaps when the channel extraction sample count disagrees with the verified WAV", async (t) => {
+  const data = await fixture(t);
+  if (!data) return;
+  const picture_duration = { pts: "1", time_base: "1/25" };
+  const [evidence] = await measurePauseEvidence(data.audioPath, buildPauseCandidates(transcript),
+    { ...data.manifest, picture_duration },
+    { ...data.media, alignment: { ...data.media.alignment, picture_duration } });
+  assert.equal(evidence.clock_verified, false);
+});

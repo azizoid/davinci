@@ -1,5 +1,11 @@
 import { createHash } from "node:crypto";
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
+
+import { alignedAudioFilter } from "./audio-alignment.mjs";
+import { run } from "./runtime.mjs";
 
 function escapeXml(value) {
   return String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;");
@@ -35,6 +41,9 @@ function readPcm16Wav(buffer) {
       channels = buffer.readUInt16LE(content + 2);
       sampleRate = buffer.readUInt32LE(content + 4);
       bitsPerSample = buffer.readUInt16LE(content + 14);
+      if (encoding === 0xfffe && size >= 40 && buffer.readUInt16LE(content + 16) >= 22
+        && buffer.readUInt16LE(content + 18) === 16
+        && buffer.subarray(content + 24, content + 40).equals(Buffer.from("0100000000001000800000aa00389b71", "hex"))) encoding = 1;
     } else if (name === "data") {
       dataStart = content;
       dataSize = size;
@@ -49,7 +58,37 @@ function readPcm16Wav(buffer) {
   return { sampleRate, channels, dataStart, dataSize };
 }
 
-export async function measurePauseEvidence(audioPath, candidateGaps, alignment) {
+async function channelPreservingPcm(media, manifest) {
+  const { alignment, probe, editPath } = media;
+  if (!alignment || !Number.isInteger(alignment.audio_stream_index) || alignment.audio_stream_index < 0
+    || probe.audio.stream_index !== alignment.audio_stream_index
+    || probe.video?.stream_index !== alignment.video_stream_index
+    || ["video_stream_index", "audio_stream_index", "video_start", "audio_start", "picture_duration"]
+      .some((key) => manifest[key] == null || !isDeepStrictEqual(manifest[key], alignment[key]))) return null;
+  let directory;
+  try {
+    const transform = alignedAudioFilter(alignment, manifest.sample_rate);
+    if (transform.sample_count !== manifest.sample_count) return null;
+    directory = await mkdtemp(join(tmpdir(), "pause-channel-pcm-"));
+    const path = join(directory, "channels.wav");
+    // Keep every selected-track channel: a mono mix can cancel opposite-phase reactions.
+    await run("ffmpeg", [
+      "-v", "error", "-y", "-copyts", "-i", editPath, "-map", `0:${alignment.audio_stream_index}`,
+      "-vn", "-af", transform.filter, "-ar", String(manifest.sample_rate), "-c:a", "pcm_s16le", path,
+    ]);
+    const buffer = await readFile(path);
+    const format = readPcm16Wav(buffer);
+    if (format.channels !== probe.audio.channels || format.sampleRate !== manifest.sample_rate
+      || format.dataSize / (format.channels * 2) !== manifest.sample_count) return null;
+    return { buffer, format };
+  } catch {
+    return null;
+  } finally {
+    if (directory) await rm(directory, { recursive: true, force: true });
+  }
+}
+
+export async function measurePauseEvidence(audioPath, candidateGaps, alignment, media) {
   const unknown = (gap) => ({
     id: gap.id,
     start_ms: gap.start_ms,
@@ -60,7 +99,8 @@ export async function measurePauseEvidence(audioPath, candidateGaps, alignment) 
   });
   if (!candidateGaps.length) return [];
   if (alignment?.analysis_origin_s !== 0 || alignment.mapping?.source_time !== "first_displayed_video_frame"
-    || alignment.pcm_format !== "pcm_s16le" || alignment.channels !== 1) {
+    || alignment.pcm_format !== "pcm_s16le" || alignment.channels !== 1
+    || !Number.isInteger(media?.probe?.audio?.channels) || media.probe.audio.channels < 1) {
     return candidateGaps.map(unknown);
   }
   let buffer;
@@ -78,6 +118,12 @@ export async function measurePauseEvidence(audioPath, candidateGaps, alignment) 
     return candidateGaps.map(unknown);
   }
 
+  if (media.probe.audio.channels > 1) {
+    const pcm = await channelPreservingPcm(media, alignment);
+    if (!pcm) return candidateGaps.map(unknown);
+    ({ buffer, format } = pcm);
+  }
+
   const windowSize = Math.max(1, Math.round(sampleRate * PAUSE_WINDOW_MS / 1000));
   const sampleToMs = (sample) => sample * 1000 / sampleRate;
   return candidateGaps.map((gap) => {
@@ -90,7 +136,9 @@ export async function measurePauseEvidence(audioPath, candidateGaps, alignment) 
       const stop = Math.min(start + windowSize, end);
       let windowPeak = 0;
       for (let sample = start; sample < stop; sample += 1) {
-        windowPeak = Math.max(windowPeak, Math.abs(buffer.readInt16LE(format.dataStart + sample * 2)));
+        for (let channel = 0; channel < format.channels; channel += 1) {
+          windowPeak = Math.max(windowPeak, Math.abs(buffer.readInt16LE(format.dataStart + (sample * format.channels + channel) * 2)));
+        }
       }
       peak = Math.max(peak, windowPeak);
       if (windowPeak > PAUSE_ACTIVITY_PEAK) evidence.activity_windows.push({ start_ms: sampleToMs(start), end_ms: sampleToMs(stop) });

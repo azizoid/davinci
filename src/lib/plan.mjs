@@ -1,5 +1,5 @@
 import { parseRational } from "./runtime.mjs";
-import { assertWholeWords, classifySourceWords, keptTranscriptWords, mergeFrameIntervals, subtractFrameIntervals, wordSafeRemovalFrames } from "./word-safe.mjs";
+import { assertWholeWords, classifySourceWords, keptTranscriptWords, mergeFrameIntervals, subtractFrameIntervals, wordMilliseconds, wordSafeRemovalFrames } from "./word-safe.mjs";
 
 const FILLERS = new Set(["um", "uh", "uhm", "hmm", "hm", "er", "erm", "ah", "agh"]);
 const CUTTABLE_FILLERS = new Set(["um", "uh", "uhm", "hmm", "hm", "er", "erm"]);
@@ -26,8 +26,8 @@ export function buildPauseCandidates(transcript) {
   for (const [index, word] of transcript.words.entries()) {
     const nextWord = transcript.words[index + 1];
     if (!nextWord || nextWord.start_s <= word.end_s) continue;
-    const startMs = Math.max(Math.round(word.start_s * 1000) + 1, Math.round(word.end_s * 1000));
-    const endMs = Math.round(nextWord.start_s * 1000);
+    const startMs = wordMilliseconds(word).end_ms;
+    const endMs = wordMilliseconds(nextWord).start_ms;
     if (endMs <= startMs) continue;
     gaps.push({
       id: `pause-${String(index + 1).padStart(6, "0")}`,
@@ -67,8 +67,7 @@ export function buildObservations(transcript, probe, pauseEvidence = []) {
   const nextId = () => `observation-${String(observationIndex++).padStart(6, "0")}`;
 
   for (const [index, word] of words.entries()) {
-    const startMs = Math.round(word.start_s * 1000);
-    const endMs = Math.max(startMs + 1, Math.round(word.end_s * 1000));
+    const { start_ms: startMs, end_ms: endMs } = wordMilliseconds(word);
     const normalized = cleanWord(word.text);
     const types = ["speech"];
     if (FILLERS.has(normalized)) types.push("filler", "hesitation");
@@ -114,8 +113,7 @@ export function buildObservations(transcript, probe, pauseEvidence = []) {
     }
 
     if (cleanWord(word.text) === cleanWord(nextWord.text) && normalized.length > 1) {
-      const repeatStart = Math.round(nextWord.start_s * 1000);
-      const repeatEnd = Math.max(repeatStart + 1, Math.round(nextWord.end_s * 1000));
+      const { start_ms: repeatStart, end_ms: repeatEnd } = wordMilliseconds(nextWord);
       observations.push({
         id: nextId(),
         ...coordinates(repeatStart, repeatEnd, probe),
@@ -311,8 +309,8 @@ function resolveRemovalProposals(proposals, reviewFrames, transcript, probe, fra
         ...proposal,
         id: index === 0 ? proposal.id : `${proposal.id}-${index + 1}`,
         ...part,
-        start_ms: toMs(part.start_frame),
-        end_ms: toMs(part.end_frame),
+        start_ms: Math.round(toMs(part.start_frame)),
+        end_ms: Math.round(toMs(part.end_frame)),
         proposal: evidence,
         adjustment_reasons: adjustmentReasons,
       });
@@ -323,8 +321,8 @@ function resolveRemovalProposals(proposals, reviewFrames, transcript, probe, fra
 
 export function buildEditPlan(transcript, observations, probe, identifiers, editorialPlan = null) {
   const frameLimit = sourceFrameCount(probe);
-  const toMs = (frame) => frame * 1000 / probe.video.fps;
-  const durationMs = Math.max(Math.ceil(pictureDurationSeconds(probe) * 1000), toMs(frameLimit));
+  const toMs = (frame) => Math.round(frame * 1000 / probe.video.fps);
+  const durationMs = Math.max(Math.ceil(pictureDurationSeconds(probe) * 1000), Math.ceil(frameLimit * 1000 / probe.video.fps));
   const reviewRanges = editorialPlan?.review_ranges || [];
   const reviewFrames = reviewRanges.map((range) => sourceRangeToFrames(range, probe));
   const editorialMetadata = editorialPlan ? {
@@ -380,8 +378,8 @@ export function buildEditPlan(transcript, observations, probe, identifiers, edit
       source_end_frame: range.end_frame,
       source_start_ms: startMs,
       source_end_ms: endMs,
-      audio_start_sample: Math.floor(startMs * probe.audio.sample_rate / 1000 + 1e-7),
-      audio_end_sample: Math.ceil(endMs * probe.audio.sample_rate / 1000 - 1e-7),
+      audio_start_sample: Math.floor(range.start_frame * probe.audio.sample_rate / probe.video.fps + 1e-7),
+      audio_end_sample: Math.ceil(range.end_frame * probe.audio.sample_rate / probe.video.fps - 1e-7),
       timeline_start_frame: timelineStart,
       role: "dialogue",
     });

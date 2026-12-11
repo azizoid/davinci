@@ -265,6 +265,28 @@ test("two aligned revisions keep the WAV, raw JSON and source time", needsMediaT
   assert.deepEqual(times, [1]);
 });
 
+test("a changed transcript origin blocks resume and forces a fresh transcription on replan", needsMediaTools, async (t) => {
+  const root = await workDirectory(t);
+  const times = mockProviders(t);
+  const source = join(root, "fixture.mov");
+  await makeSource(source, { audioStart: 1 });
+  const delivery = await runEdit(root, { source, project: "fixture" });
+  const workspace = jobWorkspace(root, "fixture", delivery.job_id);
+  const manifestPath = join(workspace.analysisPath, "audio-analysis-manifest.json");
+  const manifest = await readJson(manifestPath);
+  const job = await readJson(workspace.manifestPath);
+  assert.equal(job.audio_analysis_manifest_sha256, await sha256(manifestPath));
+  assert.equal(manifest.raw_transcript_origin_s, 0);
+  assert.equal(manifest.offset_s, 1);
+  await writeJson(manifestPath, { ...manifest, raw_transcript_origin_s: 1 });
+  await writeJson(workspace.manifestPath, { ...job, state: "ready_to_publish" });
+  const options = { project: "fixture", job: workspace.jobId };
+  await assert.rejects(runResume(root, options), /manifest.*replan/iu);
+  const revision = await runReplan(root, options);
+  await assertAnalysis(jobWorkspace(root, "fixture", revision.job_id), 1);
+  assert.deepEqual(times, [1, 1]);
+});
+
 async function legacyJob(root, late, mismatched = false) {
   const workspace = jobWorkspace(root, "fixture");
   const mediaPath = join(root, "fixture.mov");
@@ -283,6 +305,28 @@ async function legacyJob(root, late, mismatched = false) {
     "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", wav]);
   return { workspace, job, wav };
 }
+
+test("a revision from before manifest pinning must agree with its saved word and event times", needsMediaTools, async (t) => {
+  const root = await workDirectory(t);
+  const times = mockProviders(t);
+  const legacy = await legacyJob(root, true);
+  const migrated = await runReplan(root, { project: "fixture", job: legacy.workspace.jobId });
+  const workspace = jobWorkspace(root, "fixture", migrated.job_id);
+  const options = { project: "fixture", job: workspace.jobId };
+  const job = await readJson(workspace.manifestPath);
+  delete job.audio_analysis_manifest_sha256;
+  await writeJson(workspace.manifestPath, job);
+  const valid = await runReplan(root, options);
+  await assertAnalysis(jobWorkspace(root, "fixture", valid.job_id), 0);
+  assert.deepEqual(times, []);
+  const manifestPath = join(workspace.analysisPath, "audio-analysis-manifest.json");
+  const manifest = await readJson(manifestPath);
+  assert.equal(manifest.raw_transcript_origin_s, 1);
+  await writeJson(manifestPath, { ...manifest, raw_transcript_origin_s: 0 });
+  const fresh = await runReplan(root, options);
+  await assertAnalysis(jobWorkspace(root, "fixture", fresh.job_id), 1);
+  assert.deepEqual(times, [1]);
+});
 
 for (const late of [false, true]) {
   test(`replan proves and migrates a ${late ? "delayed" : "zero-offset"} legacy WAV only once`, needsMediaTools, async (t) => {

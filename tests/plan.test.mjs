@@ -274,3 +274,67 @@ test("retains a whole word when review protects only an interior frame", () => {
   assert.deepEqual(plan.keptWords, [word]);
   assert.deepEqual(plan.removedIntervals, []);
 });
+
+test("removes a whole filler using the rounded timestamps supplied to the editor", () => {
+  const words = [
+    { id: "before", text: "Before.", start_s: 0, end_s: 0.4 },
+    { id: "filler", text: "Um", start_s: 1.0006, end_s: 1.2994 },
+    { id: "after", text: "After.", start_s: 2, end_s: 3.003 },
+  ];
+  const source = { words };
+  const observations = buildObservations(source, fractionalProbe);
+  const token = buildEditorialView(source, observations).phrases.flatMap(({ tokens }) => tokens)
+    .find(({ id }) => id === "filler");
+  assert.deepEqual([token.start_ms, token.end_ms], [1001, 1299]);
+  const plan = compileExplicitRemoval(words, token.start_ms, token.end_ms);
+  assert.deepEqual(plan.keptWords.map(({ id }) => id), ["before", "after"]);
+  assert.deepEqual(plan.editPlan.segments.map((s) => [s.source_start_frame, s.source_end_frame]), [[0, 29], [39, 90]]);
+
+  const automatic = buildEditPlan(source, observations, fractionalProbe, { jobId: "rounded-filler" });
+  assert.deepEqual(automatic.keptWords.map(({ id }) => id), ["before", "after"]);
+});
+
+test("keeps a word when a rounded proposal covers only part of its token", () => {
+  const words = [{ id: "filler", text: "Um", start_s: 1.0006, end_s: 1.2994 }];
+  for (const [start, end] of [[1002, 1299], [1001, 1298]]) {
+    const plan = compileExplicitRemoval(words, start, end);
+    assert.deepEqual(plan.keptWords, words);
+    assert.deepEqual(plan.removedIntervals, []);
+  }
+});
+
+test("shares the minimum one-millisecond token range between observations, editorial view and cuts", () => {
+  const source = { words: [{ id: "filler", text: "Um", start_s: 1.0006, end_s: 1.0007 }] };
+  const observations = buildObservations(source, fractionalProbe);
+  const token = buildEditorialView(source, observations).phrases[0].tokens[0];
+  const observation = observations.observations[0];
+  assert.deepEqual([token.start_ms, token.end_ms, observation.start_ms, observation.end_ms], [1001, 1002, 1001, 1002]);
+  const plan = compileExplicitRemoval(source.words, token.start_ms, token.end_ms);
+  assert.deepEqual(plan.keptWords, []);
+  assert.deepEqual(plan.editPlan.segments.map((s) => [s.source_start_frame, s.source_end_frame]), [[0, 29], [30, 90]]);
+});
+
+test("keeps neighboring speech that shares a frame with a rounded full-token removal", () => {
+  const words = [
+    { id: "before", text: "Before", start_s: 0, end_s: 1.0005 },
+    { id: "filler", text: "um", start_s: 1.0006, end_s: 1.2994 },
+    { id: "after", text: "after.", start_s: 2, end_s: 3.003 },
+  ];
+  const plan = compileExplicitRemoval(words, 1001, 1299);
+  assert.deepEqual(plan.keptWords, words);
+  assert.deepEqual(plan.removedIntervals, []);
+});
+
+test("serializes integer milliseconds without rounding the fractional-frame audio clock", () => {
+  const words = [
+    { id: "before", text: "Before.", start_s: 0, end_s: 1.01 },
+    { id: "after", text: "After.", start_s: 1.07, end_s: 3.003 },
+  ];
+  const plan = compileExplicitRemoval(words, 1010, 1070);
+  assert.deepEqual(plan.removedIntervals, [{ start_ms: 1034, end_ms: 1068 }]);
+  const [cut] = plan.decisionList.decisions.filter(({ action }) => action === "remove");
+  assert.deepEqual([cut.start_ms, cut.end_ms], [1034, 1068]);
+  assert.deepEqual(plan.editPlan.segments.map((segment) => [
+    segment.source_start_ms, segment.source_end_ms, segment.audio_start_sample, segment.audio_end_sample,
+  ]), [[0, 1034, 0, 49650], [1068, 3003, 51251, 144144]]);
+});

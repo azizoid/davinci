@@ -7,6 +7,9 @@ import { ensureDir, fileExists, parseRational, run } from "./runtime.mjs";
 
 const MUSIC_EXTENSIONS = new Set([".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"]);
 const FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
+const RENDER_SAMPLE_RATE = 48000;
+// afftdn delays audio by two 12.5 ms hops; feed silence through it to recover the picture tail.
+const DENOISE_DELAY_SAMPLES = 1200;
 
 export async function discoverMusicTrack(workspacePath, explicitPath) {
   if (explicitPath) {
@@ -39,9 +42,11 @@ export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, pr
   const filterParts = [];
   const framesPerSecond = parseRational(plan.source_timebase);
   const chapterFiles = await writeChapterTitleFiles(plan.chapters || [], projectAssetsPath);
-  const dialogue = alignedAudioFilter(alignment, alignment.audio_sample_rate);
+  const dialogue = alignedAudioFilter(alignment, RENDER_SAMPLE_RATE);
   filterParts.push(
-    `[0:${alignment.audio_stream_index}]${dialogue.filter},highpass=f=75,lowpass=f=15000,afftdn=nr=8:nf=-48:tn=1,` +
+    `[0:${alignment.audio_stream_index}]${dialogue.filter},apad=pad_len=${DENOISE_DELAY_SAMPLES},` +
+    `highpass=f=75,lowpass=f=15000,afftdn=nr=8:nf=-48:tn=1,` +
+    `atrim=start_sample=${DENOISE_DELAY_SAMPLES}:end_sample=${dialogue.sample_count + DENOISE_DELAY_SAMPLES},asetpts=N/SR/TB,` +
     `acompressor=threshold=0.09:ratio=2.2:attack=20:release=220:makeup=1.2,` +
     `asplit=${segments.length}${segments.map((_, index) => `[clean${index}]`).join("")}`,
   );
@@ -87,7 +92,7 @@ export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, pr
 
   if (musicPath) {
     filterParts.push(
-      `[1:a:0]aresample=48000,volume=0.12,afade=t=in:st=0:d=1[music]`,
+      `[1:a:0]aresample=${RENDER_SAMPLE_RATE},volume=0.12,afade=t=in:st=0:d=1[music]`,
       `[speech]asplit=2[sidechain][dialogue]`,
       `[music][sidechain]sidechaincompress=threshold=0.025:ratio=8:attack=25:release=500[ducked]`,
       `[dialogue][ducked]amix=inputs=2:duration=first:dropout_transition=2,alimiter=limit=0.95:latency=1[aout]`,
@@ -100,7 +105,7 @@ export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, pr
     "-filter_complex", filterParts.join(";"),
     "-map", "[vout]", "-map", "[aout]",
     "-c:v", "libx264", "-preset", "medium", "-crf", "18", "-r", plan.timeline_timebase,
-    "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart",
+    "-c:a", "aac", "-ar", String(RENDER_SAMPLE_RATE), "-b:a", "192k", "-movflags", "+faststart",
     "-metadata", "title=Autonomous AI Edit",
     outputPath,
   );

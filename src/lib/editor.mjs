@@ -1,4 +1,5 @@
 import { pictureDurationSeconds } from "./plan.mjs";
+import { wordMilliseconds } from "./word-safe.mjs";
 
 const RESPONSES_URL = "https://api.openai.com/v1/responses";
 
@@ -133,8 +134,7 @@ export function buildEditorialView(transcript, observations) {
         return {
         id: word.id,
         text: word.text,
-        start_ms: Math.round(word.start_s * 1000),
-        end_ms: Math.max(Math.round(word.start_s * 1000) + 1, Math.round(word.end_s * 1000)),
+        ...wordMilliseconds(word),
         duration_ms: Math.max(1, Math.round((word.end_s - word.start_s) * 1000)),
         gap_before_ms: previousWord
           ? Math.max(0, Math.round((word.start_s - previousWord.end_s) * 1000))
