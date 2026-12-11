@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, rmdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
 import { createAudioAnalysisManifest } from "../src/lib/audio-alignment.mjs";
 import { measurePauseEvidence } from "../src/lib/audio-review.mjs";
-import { runEdit } from "../src/lib/pipeline.mjs";
+import { createFcpXml } from "../src/lib/fcpxml.mjs";
+import { runEdit, runResume } from "../src/lib/pipeline.mjs";
 import { buildEditPlan, buildObservations, buildPauseCandidates } from "../src/lib/plan.mjs";
 import { extractAnalysisAudio, probeAudioAlignment, probeMedia, selectDialogueTrack } from "../src/lib/probe.mjs";
 import { run, sha256, writeJson } from "../src/lib/runtime.mjs";
@@ -114,6 +115,64 @@ test("keeps a 10 kHz reaction lost in the 16 kHz transcription WAV", async (t) =
   assert.deepEqual(gap.protection_reasons, ["audible_activity"]);
   assert.deepEqual(data.result.removedIntervals, []);
 });
+
+for (const interruptedStage of ["render", "publish"]) {
+  test(`rejects a stale dead-air cut after an interrupted ${interruptedStage}`, async (t) => {
+    const data = await fixture(t, { channels: 1, sampleRate: 48000, channelSignals: [
+      "0.45*sin(2*PI*10000*t)*pow(sin(PI*(t-2)/2),2)*between(t,2,4)",
+    ] });
+    if (!data) return;
+    const environment = { WORKSPACE_RIGHTS_ATTESTED: "true", EDITOR_PROVIDER: "heuristic" };
+    for (const [key, value] of Object.entries(environment)) {
+      const previous = process.env[key];
+      process.env[key] = value;
+      t.after(() => { if (previous === undefined) delete process.env[key]; else process.env[key] = previous; });
+    }
+    const project = "stale-pause";
+    const projectPath = join(data.directory, "projects", project);
+    const mockTranscript = join(data.directory, "transcript.json");
+    await writeJson(mockTranscript, { words: transcript.words.map(({ text, start_s, end_s }) => ({
+      type: "word", text, start: start_s, end: end_s,
+    })) });
+    const music = join(data.directory, "music.wav");
+    if (interruptedStage === "render") await writeFile(music, "incomplete music file");
+    else await mkdir(join(projectPath, "project.json"), { recursive: true });
+    await assert.rejects(runEdit(data.directory, {
+      source: data.media.editPath, project, transcriber: "mock", mockTranscript,
+      resolveMode: "fcpxml", renderFinal: interruptedStage === "render", music,
+    }), interruptedStage === "render" ? /Command failed: ffmpeg/u : /EISDIR/u);
+    const [jobId] = await readdir(join(projectPath, ".work"));
+    const workspace = jobWorkspace(data.directory, project, jobId);
+    const readJson = async (path) => JSON.parse(await readFile(path, "utf8"));
+    const job = await readJson(workspace.manifestPath);
+    assert.equal(Boolean(job.delivery), interruptedStage === "publish");
+    const probe = await readJson(join(workspace.analysisPath, "media-probe.json"));
+    const savedTranscript = await readJson(join(workspace.analysisPath, "transcript.normalized.json"));
+    const editorial = await readJson(join(workspace.planPath, "editorial-plan.json"));
+    // Reproduce the old low-bandwidth detector's saved assembly without changing its pinned media or analysis.
+    const quiet = buildObservations(savedTranscript, probe, buildPauseCandidates(savedTranscript).map((gap) => ({
+      ...gap, clock_verified: true, peak_level_dbfs: null, activity_windows: [],
+    })));
+    const stale = buildEditPlan(savedTranscript, quiet, probe, { jobId }, editorial);
+    assert.deepEqual(stale.removedIntervals, [{ start_ms: 1520, end_ms: 5480 }]);
+    await writeJson(join(workspace.planPath, "edit-plan.json"), stale.editPlan);
+    await writeJson(join(workspace.planPath, "edit-decision-list.json"), stale.decisionList);
+    const timeline = join(workspace.outputPath, "resolve", "timeline.fcpxml");
+    await writeFile(timeline, createFcpXml(stale.editPlan, probe, {
+      hostSourcePath: join(projectPath, job.edit_media.path), projectName: jobId,
+    }));
+    const savedTimeline = await readFile(timeline, "utf8");
+    if (interruptedStage === "render") {
+      await run("ffmpeg", ["-v", "error", "-y", "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono:d=9", music]);
+    } else await rmdir(join(projectPath, "project.json"));
+    await assert.rejects(runResume(data.directory, { project, job: jobId }), /pause.*1000.*6000.*[Uu]se replan/u);
+    const qc = await readJson(join(workspace.jobPath, "validation", "qc-report.json"));
+    assert.equal(qc.status, "failed");
+    assert.ok(qc.checks.some((check) => check.name === "pause_protection" && check.status === "failed"));
+    assert.equal(await readFile(timeline, "utf8"), savedTimeline);
+    assert.equal((await readJson(workspace.manifestPath)).state, "failed");
+  });
+}
 
 test("keeps a full-scale click on the last surround channel and preserves the transcription WAV", async (t) => {
   const data = await observe(t, { channels: 6, channelSignals: ["0", "0", "0", "0", "0", "-eq(n,65537)"] });

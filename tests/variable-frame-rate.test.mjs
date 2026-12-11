@@ -10,6 +10,7 @@ import { pathToFileURL } from "node:url";
 
 import { verifyEditPlan, verifyRender } from "../src/lib/delivery-checks.mjs";
 import { runEdit, runReplan, runResume } from "../src/lib/pipeline.mjs";
+import { buildEditPlan } from "../src/lib/plan.mjs";
 import { probeMedia, probeVideoTiming } from "../src/lib/probe.mjs";
 import { parseRational, run, sha256 } from "../src/lib/runtime.mjs";
 import { jobWorkspace, storeSource } from "../src/lib/workspace.mjs";
@@ -19,7 +20,7 @@ const needsMediaTools = { skip: toolsAvailable ? false : "FFmpeg and FFprobe are
 const frameSeconds = 1 / 30;
 const json = async (path) => JSON.parse(await readFile(path, "utf8"));
 
-async function fixture(t, { vfr = true, extension = "mp4", audioSeconds = 4, videoStart = 0, audioStart = 0,
+async function fixture(t, { vfr = true, extension = "mp4", videoSeconds = 4, audioSeconds = 4, videoStart = 0, audioStart = 0,
   rate = vfr ? "30" : "30000/1001", select = "lt(n,30)+mod(n,2)", videoOptions = [] } = {}) {
   const root = await mkdtemp(join(tmpdir(), "davinchi-vfr-"));
   t.after(() => rm(root, { force: true, recursive: true }));
@@ -28,7 +29,7 @@ async function fixture(t, { vfr = true, extension = "mp4", audioSeconds = 4, vid
   if (vfr) filters.push(`select='${select}'`);
   await run("ffmpeg", [
     "-v", "error", "-f", "lavfi", "-itsoffset", String(videoStart),
-    "-i", `color=blue:s=96x64:r=${rate}:d=4`,
+    "-i", `color=blue:s=96x64:r=${rate}:d=${videoSeconds}`,
     "-f", "lavfi", "-itsoffset", String(audioStart),
     "-i", `sine=frequency=440:sample_rate=48000:duration=${audioSeconds}`,
     "-vf", filters.join(","), "-fps_mode", "passthrough",
@@ -252,6 +253,41 @@ async function editFixture(t, fixtureOptions) {
   });
   return { root, source, options: { source, project: "fixture", transcriber: "mock", mockTranscript: transcript, resolveMode: "fcpxml", renderFinal: true } };
 }
+
+test("keeps the final word at a millisecond-rounded MKV picture end", needsMediaTools, async (t) => {
+  const { root, source, options } = await editFixture(t, {
+    vfr: false, extension: "mkv", videoSeconds: 1.53, audioSeconds: 1.535, videoOptions: ["-bf", "0"],
+  });
+  const timing = await probeVideoTiming(source);
+  assert.equal(timing.cadence, "cfr");
+  assert.equal(timing.target_rate, "30000/1001");
+  assert.equal(timing.frame_count, 46);
+  assert.equal(timing.time_base, "1/1000");
+  assert.equal(timing.end_pts - timing.first_pts, 1535);
+  await writeFile(options.mockTranscript, JSON.stringify({ words: [
+    { type: "word", text: "Ending.", start: 1.385, end: 1.535 },
+  ] }));
+
+  const delivery = await runEdit(root, { ...options, renderFinal: false, captions: true });
+  const workspace = jobWorkspace(root, options.project, delivery.job_id);
+  const plan = await json(join(workspace.planPath, "edit-plan.json"));
+  const probe = await json(join(workspace.analysisPath, "media-probe.json"));
+  const transcript = await json(join(workspace.analysisPath, "transcript.normalized.json"));
+  assert.equal(transcript.words[0].end_s, 1.535);
+  assert.deepEqual(plan.segments.map((clip) => [clip.source_start_frame, clip.source_end_frame]), [[0, 46]]);
+  assert.match(await readFile(join(workspace.outputPath, "captions.srt"), "utf8"), /--> 00:00:01,535\nEnding\./u);
+  const clipped = { ...plan, segments: [{ ...plan.segments[0], source_end_frame: 45, source_end_ms: 1502 }] };
+  assert.throws(() => verifyEditPlan(clipped, probe, timing, transcript), /partially kept source word/u);
+  const beyondPicture = { words: [{ ...transcript.words[0], end_s: 1.536 }] };
+  assert.throws(() => verifyEditPlan(plan, probe, timing, beyondPicture), /partially kept source word/u);
+
+  const observations = await json(join(workspace.analysisPath, "observations.json"));
+  const cut = buildEditPlan(transcript, observations, probe, { jobId: "trim-ending" }, {
+    keep_ranges: [{ start_ms: 0, end_ms: 1535 }],
+    remove_ranges: [{ start_ms: 1385, end_ms: 1535, reason: "Remove the final word." }],
+  });
+  assert.deepEqual(cut.editPlan.segments.map((clip) => [clip.source_start_frame, clip.source_end_frame]), [[0, 41]]);
+});
 
 test("keeps the final word after a dropped frame on a one-tick-per-frame clock", needsMediaTools, async (t) => {
   const { root, source, options } = await editFixture(t, {

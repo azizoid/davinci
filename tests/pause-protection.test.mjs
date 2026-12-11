@@ -231,6 +231,31 @@ test("does not clip adjacent speech when an explicit range straddles a review", 
   assert.ok(result.decisionList.skipped_removals.some((entry) => entry.adjustment_reasons.includes("word_boundary")));
 });
 
+test("saved pause checks retain authorized editorial removals and omissions", async (t) => {
+  const { transcript, observations } = await observe(t, { fixture: { signalStart: 2, signalEnd: 4, amplitude: 200 } });
+  for (const choices of [
+    { remove_ranges: [{ start_ms: 1520, end_ms: 5480, reason: "Remove the reaction." }] },
+    { keep_ranges: [{ start_ms: 0, end_ms: 1520 }, { start_ms: 5480, end_ms: 9000 }] },
+  ]) {
+    const savedEditorial = editorial(choices);
+    const explicit = plan.buildEditPlan(transcript, observations, probe, identifiers, savedEditorial).editPlan;
+    assert.equal(framesIn(explicit.segments, 38, 137).size, 0);
+    assert.doesNotThrow(() => deliveryChecks.verifySavedPauseProtection(explicit, { transcript, observations, probe }, savedEditorial));
+  }
+});
+
+test("saved pause checks protect gaps when current audio evidence is unknown", async (t) => {
+  const { transcript, observations } = await observe(t, { clock: false });
+  const safe = plan.buildEditPlan(transcript, observations, probe, identifiers, editorial()).editPlan;
+  const stale = { ...safe, segments: [
+    { source_start_frame: 0, source_end_frame: 38 },
+    { source_start_frame: 137, source_end_frame: 225 },
+  ] };
+  const analysis = { transcript, observations, probe };
+  assert.throws(() => deliveryChecks.verifySavedPauseProtection(stale, analysis, editorial()), /pause.*1000.*6000.*[Uu]se replan/u);
+  assert.doesNotThrow(() => deliveryChecks.verifySavedPauseProtection(safe, analysis, editorial()));
+});
+
 
 test("replan replaces stale gap evidence using the aligned saved WAV", async (t) => {
   const root = await mkdtemp(join(tmpdir(), "pause-replan-"));
@@ -297,5 +322,8 @@ test("keeps passed QC when resuming an interrupted publish", verifiedJobOptions,
   const interrupted = JSON.parse(await readFile(workspace.manifestPath, "utf8"));
   await writeJson(workspace.manifestPath, { ...interrupted, state: "ready_to_publish" });
   assert.deepEqual(await resume(), delivery);
-  assert.deepEqual(JSON.parse(await readFile(reportPath, "utf8")), qc);
+  const resumedQc = JSON.parse(await readFile(reportPath, "utf8"));
+  const pauseCheck = resumedQc.checks.find((check) => check.name === "pause_protection");
+  assert.equal(pauseCheck?.status, "passed");
+  assert.deepEqual({ ...resumedQc, checks: resumedQc.checks.filter((check) => check !== pauseCheck) }, qc);
 });

@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import { alignedAudioFilter, ANALYSIS_SAMPLE_RATE, AUDIO_ANALYSIS_MANIFEST, createAudioAnalysisManifest, proveLegacyAudioMapping } from "./audio-alignment.mjs";
 import { measurePauseEvidence, writeAudioCutReviews } from "./audio-review.mjs";
-import { trackDeliveryChecks, verifyCaptions, verifyEditPlan, verifyFcpXml, verifyProjectExport, verifyRender, verifyResolveSnapshot, verifyReviewCoverage } from "./delivery-checks.mjs";
+import { trackDeliveryChecks, verifyCaptions, verifyEditPlan, verifyFcpXml, verifyProjectExport, verifyRender, verifyResolveSnapshot, verifyReviewCoverage, verifySavedPauseProtection } from "./delivery-checks.mjs";
 import { buildEditorialView, createEditorialPlan, validateRanges } from "./editor.mjs";
 import { prepareEditMedia } from "./edit-media.mjs";
 import { createFcpXml } from "./fcpxml.mjs";
@@ -359,6 +359,7 @@ export async function runResume(root, options) {
       const checks = trackDeliveryChecks(reportPath, job.job_id, previous);
       const timing = await checks.check("edit_plan", () => verifyEditPlan(editPlan, probe, sourceTiming, transcript));
       await checks.check("review_coverage", () => verifyReviewCoverage(editPlan, [...(editPlan.review_ranges || []), ...(editorial.review_ranges || [])], probe));
+      await checks.check("pause_protection", () => verifySavedPauseProtection(editPlan, analysis, editorial));
       const captions = await checkCaptionExport(workspace, job, checks, transcript, editPlan, probe, false);
       const { outputPath } = workspace;
       const hostSourcePath = join(hostDataRoot(root), "projects", workspace.projectSlug, job.edit_media.path);
@@ -391,7 +392,8 @@ async function planEditorial(workspace, job, { transcript, observations, probe }
   return editorialPlan;
 }
 
-async function deliver(root, workspace, job, { transcript, observations, probe, sourceTiming, alignment }, editorialPlan, bridgeOverride) {
+async function deliver(root, workspace, job, analysis, editorialPlan, bridgeOverride) {
+  const { transcript, observations, probe, sourceTiming, alignment } = analysis;
   const { outputPath, planPath, analysisPath, resolvePath } = workspace;
   const settings = job.settings;
   const mode = validateMode(settings.resolve_mode);
@@ -416,7 +418,11 @@ async function deliver(root, workspace, job, { transcript, observations, probe, 
   const timing = await checks.check("edit_plan", () => verifyEditPlan(editPlan, probe, sourceTiming, transcript));
   const reviewRanges = [...(editPlan.review_ranges || []), ...(editorialPlan.review_ranges || [])];
   await checks.check("review_coverage", () => verifyReviewCoverage(editPlan, reviewRanges, probe));
-  if (!hasSavedAssembly) await writeJson(editPlanPath, editPlan);
+  if (hasSavedAssembly) {
+    await checks.check("pause_protection", () => verifySavedPauseProtection(editPlan, analysis, editorialPlan));
+  } else {
+    await writeJson(editPlanPath, editPlan);
+  }
   await writeFile(join(analysisPath, "editorial-view.md"), buildEditorialView(transcript, observations).markdown, "utf8");
   const audioPath = join(analysisPath, "audio.wav");
   if (await fileExists(audioPath)) {

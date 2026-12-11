@@ -7,12 +7,16 @@ export function wordMilliseconds({ start_s, end_s }) {
   return { start_ms, end_ms: Math.max(start_ms + 1, Math.round(end_s * 1000)) };
 }
 
-function wordFrames(word, fps) {
+function wordFrames(word, video, fps = video.fps) {
   const start_frame = Math.floor(word.start_s * fps + FRAME_EPSILON);
-  return {
-    start_frame,
-    end_frame: Math.max(start_frame + 1, Math.ceil(word.end_s * fps - FRAME_EPSILON)),
-  };
+  const end_frame = Math.max(start_frame + 1, Math.ceil(word.end_s * fps - FRAME_EPSILON));
+  // The final physical frame includes any tail rounded up to a container tick.
+  const { frames, presentation_duration_s } = video;
+  if (frames > 0 && end_frame === frames + 1 && word.end_s <= presentation_duration_s
+    && presentation_duration_s <= frames / fps + parseRational(video.time_base) + FRAME_EPSILON / fps) {
+    return { start_frame: Math.min(start_frame, frames - 1), end_frame: frames };
+  }
+  return { start_frame, end_frame };
 }
 
 function overlaps(left, right) {
@@ -50,8 +54,8 @@ export function subtractFrameIntervals(interval, blockers) {
   return pieces;
 }
 
-export function wordSafeRemovalFrames(proposals, reviewFrames, transcript, fps, frameLimit) {
-  const words = transcript.words.map((word) => ({ word, ...wordFrames(word, fps), removable: false }));
+export function wordSafeRemovalFrames(proposals, reviewFrames, transcript, video, frameLimit) {
+  const words = transcript.words.map((word) => ({ word, ...wordFrames(word, video), removable: false }));
   const candidates = proposals.map((proposal) => {
     let { start_frame, end_frame } = proposal;
     if (proposal.reason_code === "excessive_dead_air") return { start_frame, end_frame };
@@ -108,7 +112,7 @@ export function classifySourceWords(transcript, editPlan, probe) {
   const fps = parseRational(editPlan.source_timebase || probe.video.fps_expression) || probe.video.fps;
   const runs = contiguousSegments(editPlan.segments);
   return transcript.words.map((word) => {
-    const frames = wordFrames(word, fps);
+    const frames = wordFrames(word, probe.video, fps);
     const run = runs.find((candidate) => overlaps(candidate, frames));
     if (!run) return { word, status: "removed" };
     if (!contains(run, frames)) return { word, status: "partial" };

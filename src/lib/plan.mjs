@@ -279,7 +279,7 @@ function resolveRemovalProposals(proposals, reviewFrames, transcript, probe, fra
   const inwardProposals = proposals.map((proposal) => ({
     ...proposal, ...sourceRangeToFrames(proposal, probe, { inward: true }),
   }));
-  const { candidates, allowed } = wordSafeRemovalFrames(inwardProposals, reviews, transcript, probe.video.fps, frameLimit);
+  const { candidates, allowed } = wordSafeRemovalFrames(inwardProposals, reviews, transcript, probe.video, frameLimit);
   const duration = (ranges) => ranges.reduce((total, part) => total + Math.max(0, part.end_frame - part.start_frame), 0);
   for (const [proposalIndex, { removable_word_ids, ...proposal }] of proposals.entries()) {
     const original = candidates[proposalIndex];

@@ -1,7 +1,7 @@
 import { readFile, stat } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 
-import { sourceFrameCount, sourceRangeToFrames } from "./plan.mjs";
+import { buildEditPlan, sourceFrameCount, sourceRangeToFrames } from "./plan.mjs";
 import { probeMedia } from "./probe.mjs";
 import { parseRational, writeJson } from "./runtime.mjs";
 import { assertWholeWords, classifySourceWords } from "./word-safe.mjs";
@@ -111,20 +111,47 @@ export function verifyEditPlan(plan, probe, sourceTiming, transcript) {
   };
 }
 
+function firstMissingSourceFrame(segments, start, end) {
+  let nextRequired = start;
+  for (const segment of segments) {
+    if (nextRequired >= end || segment.source_start_frame > nextRequired) break;
+    nextRequired = Math.max(nextRequired, segment.source_end_frame);
+  }
+  return nextRequired < end ? nextRequired : null;
+}
+
 export function verifyReviewCoverage(plan, reviewRanges, probe) {
   const uniqueRanges = new Map(reviewRanges.map((range) => [`${range.start_ms}:${range.end_ms}`, range]));
   for (const range of uniqueRanges.values()) {
     const { start_frame: start, end_frame: end } = sourceRangeToFrames(range, probe);
-    let nextRequired = start;
-    for (const segment of plan.segments) {
-      if (nextRequired >= end || segment.source_start_frame > nextRequired) break;
-      nextRequired = Math.max(nextRequired, segment.source_end_frame);
-    }
-    if (nextRequired < end) {
-      throw new Error(`Saved edit plan omits review footage at ${range.start_ms}–${range.end_ms} ms (missing source frame ${nextRequired}). Use replan to create a safe revision.`);
+    const missing = firstMissingSourceFrame(plan.segments, start, end);
+    if (missing !== null) {
+      throw new Error(`Saved edit plan omits review footage at ${range.start_ms}–${range.end_ms} ms (missing source frame ${missing}). Use replan to create a safe revision.`);
     }
   }
   return { review_ranges: uniqueRanges.size };
+}
+
+export function verifySavedPauseProtection(plan, { transcript, observations, probe }, editorial) {
+  const protectedPauses = observations.observations.filter((item) =>
+    item.types.includes("pause_candidate") && item.protection_reasons?.length);
+  let expectedSegments;
+  for (const pause of protectedPauses) {
+    const { start_frame: first, end_frame: last } = sourceRangeToFrames(pause, probe);
+    if (firstMissingSourceFrame(plan.segments, first, last) === null) continue;
+    // A cut in this pause can still be valid if the saved editorial choices authorize it.
+    expectedSegments ??= buildEditPlan(transcript, observations, probe, { jobId: plan.plan_id }, editorial).editPlan.segments;
+    for (const expected of expectedSegments) {
+      const start = Math.max(first, expected.source_start_frame);
+      const end = Math.min(last, expected.source_end_frame);
+      if (start >= end) continue;
+      const missing = firstMissingSourceFrame(plan.segments, start, end);
+      if (missing !== null) {
+        throw new Error(`Saved edit plan removes a protected pause at ${pause.start_ms}–${pause.end_ms} ms (missing source frame ${missing}). Use replan to create a safe revision.`);
+      }
+    }
+  }
+  return { protected_pauses: protectedPauses.length };
 }
 
 function srtTimeMs(timestamp) {
