@@ -9,7 +9,7 @@ import { measurePauseEvidence } from "../src/lib/audio-review.mjs";
 import { runEdit } from "../src/lib/pipeline.mjs";
 import { buildEditPlan, buildObservations, buildPauseCandidates } from "../src/lib/plan.mjs";
 import { extractAnalysisAudio, probeAudioAlignment, probeMedia, selectDialogueTrack } from "../src/lib/probe.mjs";
-import { run, writeJson } from "../src/lib/runtime.mjs";
+import { run, sha256, writeJson } from "../src/lib/runtime.mjs";
 import { jobWorkspace } from "../src/lib/workspace.mjs";
 import { normalizeTranscript } from "../src/lib/transcribe.mjs";
 
@@ -18,13 +18,14 @@ const transcript = normalizeTranscript({ words: [
   { type: "word", text: "After.", start: 6, end: 7 },
 ] });
 
-async function fixture(t, { signal = true, selectedOrdinal = 0, delayed = false, channels = 2 } = {}) {
+async function fixture(t, { signal = true, selectedOrdinal = 0, delayed = false, channels = 2, channelSignals } = {}) {
   const directory = await mkdtemp(join(tmpdir(), "pause-channels-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const editPath = join(directory, "source.mov");
   const audioPath = join(directory, "analysis.wav");
   const tone = "0.2*sin(2*PI*440*t)*between(t,2,4)";
-  const expressions = Array.from({ length: channels }, (_, index) => !signal || index > 1 ? "0" : `${index ? "-" : ""}${tone}`).join("|");
+  const expressions = (channelSignals ?? Array.from({ length: channels }, (_, index) =>
+    !signal || index > 1 ? "0" : `${index ? "-" : ""}${tone}`)).join("|");
   try {
     await run("ffmpeg", [
       "-v", "error", "-f", "lavfi", "-i", "color=size=160x90:rate=25:duration=8",
@@ -97,15 +98,34 @@ test("keeps opposite-phase stereo reactions cancelled in the transcription WAV",
   assert.equal(gapFrames, 125);
 });
 
-test("detects channel activity in a multichannel PCM WAV extensible stream", async (t) => {
-  const data = await observe(t, { channels: 6 });
+test("keeps a full-scale click on the last surround channel and preserves the transcription WAV", async (t) => {
+  const data = await observe(t, { channels: 6, channelSignals: ["0", "0", "0", "0", "0", "-eq(n,65537)"] });
   if (!data) return;
   assert.equal(data.media.probe.audio.channels, 6);
   assert.equal(data.evidence[0].clock_verified, true);
-  assert.ok(data.evidence[0].activity_windows.length > 0);
+  assert.equal(data.evidence[0].peak_level_dbfs, 0);
+  assert.deepEqual(data.evidence[0].activity_windows, [{ start_ms: 4080, end_ms: 4100 }]);
+  assert.equal(await sha256(data.audioPath), data.manifest.wav_sha256);
   assert.deepEqual(data.result.removedIntervals, []);
+
+  const stereoProbe = { ...data.media.probe, audio: { ...data.media.probe.audio, channels: 2 } };
+  const [mismatch] = await measurePauseEvidence(data.audioPath, buildPauseCandidates(transcript), data.manifest,
+    { ...data.media, probe: stereoProbe });
+  assert.equal(mismatch.clock_verified, false);
 });
 
+test("measures sample-exact gap edges between speech and a stereo reaction", async (t) => {
+  const signal = "0.5*(eq(n,16016)+eq(n,96002))";
+  const data = await fixture(t, { channelSignals: [signal, `-(${signal})`] });
+  if (!data) return;
+  const gap = { id: "off-grid", start_ms: 1001, end_ms: 6000, start_s: 16017 / 16000, end_s: 96002 / 16000 };
+  const [inside, extended] = await measurePauseEvidence(data.audioPath,
+    [gap, { ...gap, id: "one-more-sample", end_s: 96003 / 16000 }], data.manifest, data.media);
+  assert.equal(inside.clock_verified, true);
+  assert.deepEqual(inside.activity_windows, []);
+  assert.equal(extended.clock_verified, true);
+  assert.deepEqual(extended.activity_windows, [{ start_ms: (16017 + 249 * 320) / 16, end_ms: 96003 / 16 }]);
+});
 test("still shortens verified true stereo silence", async (t) => {
   const data = await observe(t, { signal: false });
   if (!data) return;
@@ -139,6 +159,7 @@ test("protects stereo gaps when extraction or matching timing cannot be verified
   for (const media of [
     undefined,
     { ...data.media, probe: { ...data.media.probe, audio: { ...data.media.probe.audio, channels: 0 } } },
+    { ...data.media, probe: { ...data.media.probe, audio: { ...data.media.probe.audio, channels: 6 } } },
     { ...data.media, editPath: `${data.media.editPath}.missing` },
     { ...data.media, alignment: { ...data.media.alignment, audio_stream_index: 2 } },
     { ...data.media, alignment: { ...data.media.alignment, video_start: { pts: "1", time_base: "1/25" } } },
