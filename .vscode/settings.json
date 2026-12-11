@@ -1,0 +1,5 @@
+{
+  "files.exclude": {
+    "implementationPlan.*.md": true
+  }
+}
