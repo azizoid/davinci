@@ -1,10 +1,12 @@
 import { basename } from "node:path";
 import { readFile } from "node:fs/promises";
+import { requestProvider } from "./runtime.mjs";
 
 const SCRIBE_URL = "https://api.elevenlabs.io/v1/speech-to-text";
 
 export async function transcribeAudio(audioPath, options = {}) {
-  const provider = options.provider || process.env.TRANSCRIBER || "elevenlabs";
+  const provider = options.provider || process.env.TRANSCRIBER;
+  if (!provider) throw new Error("Set TRANSCRIBER=elevenlabs to send audio for transcription, or use edit --dry-run for an offline test.");
 
   if (provider === "mock") {
     if (!options.mockPath) throw new Error("Mock transcription requires --mock-transcript.");
@@ -46,15 +48,11 @@ export async function transcribeAudio(audioPath, options = {}) {
   }
   for (const keyterm of keyterms) form.append("keyterms", keyterm);
 
-  const response = await fetch(SCRIBE_URL, {
+  const body = await requestProvider("ElevenLabs Scribe", SCRIBE_URL, {
     method: "POST",
     headers: { "xi-api-key": apiKey },
     body: form,
   });
-  const body = await response.text();
-  if (!response.ok) {
-    throw new Error(`ElevenLabs Scribe returned ${response.status}: ${body.slice(0, 500)}`);
-  }
   return JSON.parse(body);
 }
 
@@ -98,8 +96,8 @@ export function normalizeTranscript(raw, { origin = 0, duration = Infinity } = {
 
   return {
     schema_version: "1.0",
-    provider: "elevenlabs",
-    model: "scribe_v2",
+    provider: raw.offline_dry_run ? "mock" : "elevenlabs",
+    model: raw.offline_dry_run ? null : "scribe_v2",
     language_code: raw.language_code || null,
     language_probability: Number.isFinite(Number(raw.language_probability))
       ? Number(raw.language_probability)

@@ -9,6 +9,10 @@ export { probeAudioAlignment } from "./audio-alignment.mjs";
 
 const STANDARD_RATES = ["24000/1001", "24/1", "25/1", "30000/1001", "30/1", "50/1", "60000/1001", "60/1", "120/1"];
 
+export function displayDimensions({ width, height, rotation = 0 }) {
+  return Math.abs(rotation % 180) === 90 ? { width: height, height: width } : { width, height };
+}
+
 export async function probeMedia(sourcePath) {
   const { stdout } = await run("ffprobe", [
     "-v",
@@ -39,6 +43,7 @@ export async function probeMedia(sourcePath) {
       codec: video.codec_name,
       width: Number(video.width),
       height: Number(video.height),
+      sample_aspect_ratio: video.sample_aspect_ratio,
       pixel_format: video.pix_fmt,
       alpha_mode: video.tags?.alpha_mode === "1",
       bits_per_raw_sample: Number(video.bits_per_raw_sample) || null,

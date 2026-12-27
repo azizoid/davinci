@@ -182,6 +182,14 @@ test("FCPXML and the bridge use the same saved framing at a fractional rate", ()
   assert.match(xml, /offset="1001\/125s" start="1001\/125s" duration="1001\/1000s">\n        <adjust-transform scale="1\.15 1\.15"/u);
 });
 
+test("the native bridge receives the display dimensions of portrait footage", () => {
+  const identifiers = { projectName: "Portrait", projectPath: "/workspace/portrait" };
+  const video = { width: 1920, height: 1080, rotation: 90 };
+  const request = createResolveRequest({}, identifiers, false, { video });
+  assert.deepEqual(request.target.portrait_size, { width: 1080, height: 1920 });
+  assert.equal(createResolveRequest({}, identifiers, false, { video: { ...video, rotation: 180 } }).target.portrait_size, undefined);
+});
+
 test("heuristic editorial provider preserves the source and delegates only safe cleanup", async () => {
   const quietOutlier = { ...transcript, words: [
     ...transcript.words.slice(0, 3),

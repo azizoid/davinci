@@ -2,7 +2,7 @@ import { readdir, writeFile } from "node:fs/promises";
 import { basename, join } from "node:path";
 
 import { alignedAudioFilter } from "./audio-alignment.mjs";
-import { probeAudioAlignment } from "./probe.mjs";
+import { displayDimensions, probeAudioAlignment } from "./probe.mjs";
 import { ensureDir, fileExists, parseRational, run } from "./runtime.mjs";
 
 const MUSIC_EXTENSIONS = new Set([".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"]);
@@ -10,6 +10,13 @@ const FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
 const RENDER_SAMPLE_RATE = 48000;
 // afftdn delays audio by two 12.5 ms hops; feed silence through it to recover the picture tail.
 const DENOISE_DELAY_SAMPLES = 1200;
+
+export function voiceFilter(dialogue) {
+  return `${dialogue.filter},apad=pad_len=${DENOISE_DELAY_SAMPLES},` +
+    `highpass=f=75,lowpass=f=15000,afftdn=nr=8:nf=-48:tn=1,` +
+    `atrim=start_sample=${DENOISE_DELAY_SAMPLES}:end_sample=${dialogue.sample_count + DENOISE_DELAY_SAMPLES},asetpts=N/SR/TB,` +
+    "acompressor=threshold=0.09:ratio=2.2:attack=20:release=220:makeup=1.2";
+}
 
 export async function discoverMusicTrack(workspacePath, explicitPath) {
   if (explicitPath) {
@@ -41,13 +48,14 @@ export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, pr
 
   const filterParts = [];
   const framesPerSecond = parseRational(plan.source_timebase);
+  const { width, height } = displayDimensions(probe.video);
+  const aspect = probe.video.sample_aspect_ratio;
+  const ratio = /^[1-9]\d*:[1-9]\d*$/u.test(aspect) ? aspect.split(":") : ["1", "1"];
+  if (Math.abs(probe.video.rotation % 180) === 90) ratio.reverse();
   const chapterFiles = await writeChapterTitleFiles(plan.chapters || [], projectAssetsPath);
   const dialogue = alignedAudioFilter(alignment, RENDER_SAMPLE_RATE);
   filterParts.push(
-    `[0:${alignment.audio_stream_index}]${dialogue.filter},apad=pad_len=${DENOISE_DELAY_SAMPLES},` +
-    `highpass=f=75,lowpass=f=15000,afftdn=nr=8:nf=-48:tn=1,` +
-    `atrim=start_sample=${DENOISE_DELAY_SAMPLES}:end_sample=${dialogue.sample_count + DENOISE_DELAY_SAMPLES},asetpts=N/SR/TB,` +
-    `acompressor=threshold=0.09:ratio=2.2:attack=20:release=220:makeup=1.2,` +
+    `[0:${alignment.audio_stream_index}]${voiceFilter(dialogue)},` +
     `asplit=${segments.length}${segments.map((_, index) => `[clean${index}]`).join("")}`,
   );
 
@@ -62,7 +70,7 @@ export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, pr
     if (scale !== 1) {
       videoFilters.push(
         `crop=w=trunc(iw/${scale}/2)*2:h=trunc(ih/${scale}/2)*2`,
-        `scale=${probe.video.width}:${probe.video.height}`,
+        `scale=${width}:${height}`,
       );
     }
     for (const chapterFile of chapterFiles.filter((chapter) => chapter.segment_index === index)) {
@@ -76,7 +84,8 @@ export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, pr
         `drawtext=fontfile=${FONT_PATH}:textfile=${escapedTextPath}:fontcolor=white:fontsize=44:box=0:x=(w-text_w)/2:y=h-135:enable='${titleEnable}'`,
       );
     }
-    videoFilters.push("format=yuv420p");
+    // Rounding the crop to even pixels can change SAR. Concat requires every shot to agree.
+    videoFilters.push(`setsar=sar=${ratio.join("/")}:max=65535`, "format=yuv420p");
     filterParts.push(`[0:${alignment.video_stream_index}]${videoFilters.join(",")}[v${index}]`);
 
     filterParts.push(

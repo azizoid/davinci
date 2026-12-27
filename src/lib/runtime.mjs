@@ -7,6 +7,33 @@ import { promisify } from "node:util";
 
 const execFileAsync = promisify(execFile);
 
+export function redactProviderSecrets(message) {
+  for (const secret of [process.env.OPENAI_API_KEY, process.env.ANTHROPIC_API_KEY, process.env.ELEVENLABS_API_KEY]) {
+    if (secret) message = message.replaceAll(secret, "[redacted]");
+  }
+  return message;
+}
+
+export async function requestProvider(provider, url, options) {
+  const timeoutMs = Number(process.env.PROVIDER_TIMEOUT_MS || 900_000);
+  if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 2_147_483_647) {
+    throw new Error("PROVIDER_TIMEOUT_MS must be a positive integer up to 2147483647.");
+  }
+  const signal = AbortSignal.timeout(timeoutMs);
+  try {
+    const response = await fetch(url, { ...options, signal });
+    const body = await response.text();
+    if (!response.ok) {
+      const detail = redactProviderSecrets(body);
+      throw new Error(`${provider} returned ${response.status}: ${detail.slice(0, 600)}`);
+    }
+    return body;
+  } catch (error) {
+    if (!signal.aborted) throw error;
+    throw new Error(`${provider} timed out after ${timeoutMs} ms. Check the connection or increase PROVIDER_TIMEOUT_MS.`, { cause: error });
+  }
+}
+
 export async function loadDotEnv(filePath) {
   let contents;
   try {
@@ -59,7 +86,7 @@ export async function run(command, args, options = {}) {
       ...options,
     });
   } catch (error) {
-    const stderr = error.stderr ? `\n${error.stderr.trim()}` : "";
+    const stderr = error.stderr ? `\n${String(error.stderr).trim()}` : "";
     throw new Error(`Command failed: ${command} ${args.join(" ")}${stderr}`, {
       cause: error,
     });

@@ -1,8 +1,9 @@
 import { readFile, stat } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
+import { DOMParser, onWarningStopParsing } from "@xmldom/xmldom";
 
 import { buildEditPlan, sourceFrameCount, sourceRangeToFrames } from "./plan.mjs";
-import { probeMedia } from "./probe.mjs";
+import { displayDimensions, probeMedia } from "./probe.mjs";
 import { parseRational, writeJson } from "./runtime.mjs";
 import { assertWholeWords, classifySourceWords } from "./word-safe.mjs";
 
@@ -132,15 +133,15 @@ export function verifyReviewCoverage(plan, reviewRanges, probe) {
   return { review_ranges: uniqueRanges.size };
 }
 
-export function verifySavedPauseProtection(plan, { transcript, observations, probe }, editorial) {
+export function verifySavedPauseProtection(plan, { transcript, observations, probe }, editorial, pacing) {
   const protectedPauses = observations.observations.filter((item) =>
-    item.types.includes("pause_candidate") && item.protection_reasons?.length);
+    item.types.includes("pause_candidate") && (pacing === "tight" || item.protection_reasons?.length));
   let expectedSegments;
   for (const pause of protectedPauses) {
     const { start_frame: first, end_frame: last } = sourceRangeToFrames(pause, probe);
     if (firstMissingSourceFrame(plan.segments, first, last) === null) continue;
     // A cut in this pause can still be valid if the saved editorial choices authorize it.
-    expectedSegments ??= buildEditPlan(transcript, observations, probe, { jobId: plan.plan_id }, editorial).editPlan.segments;
+    expectedSegments ??= buildEditPlan(transcript, observations, probe, { jobId: plan.plan_id, pacing }, editorial).editPlan.segments;
     for (const expected of expectedSegments) {
       const start = Math.max(first, expected.source_start_frame);
       const end = Math.min(last, expected.source_end_frame);
@@ -217,15 +218,42 @@ export async function verifyCaptions(srtPath, transcript, editPlan, probe) {
   return { words: retained.length, cues: cues.length };
 }
 
-// The serializer writes a restricted FCPXML layout. Check the actual file's media URL and clip timing.
-export async function verifyFcpXml(resolveXmlPath, plan, hostSourcePath, timelineFrames, bundleXmlPath) {
+function singleChild(parent, tag) {
+  const matches = Array.from(parent.children).filter((child) => child.tagName === tag);
+  if (matches.length !== 1) throw new Error(`Invalid FCPXML structure: expected one ${tag} in ${parent.tagName}.`);
+  return matches[0];
+}
+
+function parseTimeline(xml) {
+  // The exporter emits a bare doctype. Never accept entity declarations or external DTDs.
+  if (/<!DOCTYPE(?! fcpxml>)|<!ENTITY/u.test(xml)) throw new Error("Unsupported FCPXML doctype.");
+  let root;
+  try {
+    root = new DOMParser({ onError: onWarningStopParsing }).parseFromString(xml, "application/xml").documentElement;
+  } catch (error) {
+    throw new Error("Malformed FCPXML document.", { cause: error });
+  }
+  if (root.tagName !== "fcpxml" || root.getAttribute("version") !== "1.10") throw new Error("Unsupported FCPXML document.");
+  const resources = singleChild(root, "resources");
+  const asset = singleChild(resources, "asset");
+  const sequence = ["library", "event", "project", "sequence"].reduce(singleChild, root);
+  const clips = Array.from(singleChild(sequence, "spine").children);
+  const formats = Array.from(resources.children).filter((node) => node.tagName === "format");
+  const formatFor = (element) => {
+    const ref = element.getAttribute("format");
+    const matches = formats.filter((format) => format.getAttribute("id") === ref);
+    if (!ref || matches.length !== 1 || ref === asset.getAttribute("id")) throw new Error("Invalid FCPXML format reference.");
+    return matches[0];
+  };
+  return { asset, sequence, clips, sequenceFormat: formatFor(sequence), assetFormat: formatFor(asset) };
+}
+
+export async function verifyFcpXml(resolveXmlPath, plan, hostSourcePath, timelineFrames, bundleXmlPath, probe) {
   const xml = await readFile(resolveXmlPath ?? bundleXmlPath, "utf8");
-  const [, asset = "", mediaElements = ""] = xml.match(/(<asset\s[^>]*>)([\s\S]*?)<\/asset>/u) || [];
-  const media = mediaElements.match(/<media-rep\s[^>]*>/u)?.[0] || "";
-  const sourceUrl = pathToFileURL(hostSourcePath).href;
-  const serializedUrl = sourceUrl.replaceAll("&", "&amp;").replaceAll("'", "&apos;");
-  if (!xml.includes('<fcpxml version="1.10">') || !xml.trimEnd().endsWith("</fcpxml>")
-    || attribute(media, "kind") !== "original-media" || attribute(media, "src") !== serializedUrl) {
+  const { asset, sequence, clips, sequenceFormat, assetFormat } = parseTimeline(xml);
+  const media = singleChild(asset, "media-rep");
+  if (!asset.getAttribute("id") || media.getAttribute("kind") !== "original-media"
+    || media.getAttribute("src") !== pathToFileURL(hostSourcePath).href) {
     throw new Error("FCPXML does not identify the job's source media.");
   }
   const [rateNumerator, rateDenominator = "1"] = plan.timeline_timebase.split("/");
@@ -234,17 +262,43 @@ export async function verifyFcpXml(resolveXmlPath, plan, hostSourcePath, timelin
     if (!match || (match[2] && BigInt(match[2]) === 0n)) return false;
     return BigInt(match[1]) * BigInt(rateNumerator) === BigInt(frames) * BigInt(match[2] || "1") * BigInt(rateDenominator);
   };
-  const sequence = xml.match(/<sequence\s[^>]*>/u)?.[0] || "";
-  const clips = [...xml.matchAll(/<asset-clip\s[^>]*>/gu)].map(([tag]) => tag);
-  if (clips.length !== plan.segments.length || !matchesFrames(attribute(sequence, "duration"), timelineFrames)
+  for (const format of [sequenceFormat, assetFormat]) {
+    if (!matchesFrames(format.getAttribute("frameDuration"), 1)) throw new Error("FCPXML frame rate differs from the edit plan.");
+  }
+  if (probe) {
+    const matchesSize = (format, size) => format.getAttribute("width") === String(size.width)
+      && format.getAttribute("height") === String(size.height);
+    if (!matchesSize(sequenceFormat, displayDimensions(probe.video)) || !matchesSize(assetFormat, probe.video)) {
+      throw new Error("FCPXML dimensions differ from the source or its display orientation.");
+    }
+    if (!matchesFrames(asset.getAttribute("duration"), sourceFrameCount(probe))) throw new Error("FCPXML asset duration differs from the source.");
+  }
+  if (clips.length !== plan.segments.length || !matchesFrames(sequence.getAttribute("duration"), timelineFrames)
     || clips.some((clip, index) => {
       const segment = plan.segments[index];
-      return attribute(clip, "ref") !== attribute(asset, "id")
-        || !matchesFrames(attribute(clip, "start"), segment.source_start_frame)
-        || !matchesFrames(attribute(clip, "offset"), segment.timeline_start_frame)
-        || !matchesFrames(attribute(clip, "duration"), segment.source_end_frame - segment.source_start_frame);
+      return clip.tagName !== "asset-clip" || clip.getAttribute("ref") !== asset.getAttribute("id")
+        || !matchesFrames(clip.getAttribute("start"), segment.source_start_frame)
+        || !matchesFrames(clip.getAttribute("offset"), segment.timeline_start_frame)
+        || !matchesFrames(clip.getAttribute("duration"), segment.source_end_frame - segment.source_start_frame);
     })) {
     throw new Error("FCPXML clip ranges or timeline duration differ from the saved edit plan.");
+  }
+  for (const [index, clip] of clips.entries()) {
+    const children = Array.from(clip.children);
+    const scale = plan.segments[index].framing.scale;
+    if (scale !== 1) {
+      const transform = children.shift();
+      if (transform?.tagName !== "adjust-transform" || transform.getAttribute("scale") !== `${scale} ${scale}`) {
+        throw new Error(`FCPXML framing differs on clip ${index + 1}.`);
+      }
+    }
+    const chapters = (plan.chapters || []).filter((chapter) => chapter.segment_index === index);
+    if (children.length !== chapters.length || children.some((marker, i) => marker.tagName !== "chapter-marker"
+      || marker.getAttribute("value") !== chapters[i].title
+      || !matchesFrames(marker.getAttribute("start"), chapters[i].source_frame)
+      || !matchesFrames(marker.getAttribute("duration"), 1))) {
+      throw new Error(`FCPXML chapter markers or unexpected adjustments differ on clip ${index + 1}.`);
+    }
   }
   if (resolveXmlPath && bundleXmlPath && await readFile(bundleXmlPath, "utf8") !== xml) {
     throw new Error("Final Cut Pro bundle differs from the verified FCPXML timeline.");
@@ -254,10 +308,6 @@ export async function verifyFcpXml(resolveXmlPath, plan, hostSourcePath, timelin
     ...(resolveXmlPath && { imported_into_resolve: false }),
     ...(bundleXmlPath && { imported_into_final_cut_pro: false }),
   };
-}
-
-function attribute(tag, name) {
-  return tag.match(new RegExp(`\\s${name}="([^"]*)"`, "u"))?.[1];
 }
 
 export function verifyResolveSnapshot(result, plan, frameRate) {

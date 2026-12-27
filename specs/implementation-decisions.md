@@ -4,7 +4,7 @@ This file records decisions that constrain future implementation. New decisions 
 
 ## ID-001: Specification-First Scaffold
 
-- **Status:** Accepted
+- **Status:** Historical. See ID-029 for the implemented pipeline.
 - **Decision:** The initial repository contains documentation and runtime directory placeholders only. No editing pipeline is implemented yet.
 - **Rationale:** Product, editorial, legal, and autonomy boundaries must be explicit before tool-specific code is selected.
 - **Consequences:** Current acceptance is based on document completeness and consistency, not executable behavior.
@@ -18,7 +18,7 @@ This file records decisions that constrain future implementation. New decisions 
 
 ## ID-003: DaVinci Resolve Is The Finishing And Render Authority
 
-- **Status:** Accepted
+- **Status:** Superseded by ID-029 for timeline delivery and preview rendering.
 - **Decision:** The final editable timeline, finishing operations, and render are performed in DaVinci Resolve through an approved MCP server.
 - **Rationale:** Resolve provides a professional timeline, audio, caption, color, and delivery environment while MCP enables controlled automation.
 - **Consequences:** The workflow must verify MCP mutations, retain stable Resolve references, handle application availability, and avoid modifying unrelated projects or timelines.
@@ -110,6 +110,7 @@ This file records decisions that constrain future implementation. New decisions 
 ## ID-016: Local-First Processing
 
 - **Status:** Accepted
+- **Implementation** — The project opts into audio transcription with `TRANSCRIBER=elevenlabs`. The planner is the current Codex session (`EDITOR_PROVIDER=codex`) or a direct API call (`openai` or `anthropic`). The `edit` and `replan` commands accept `--editor-provider` and, for APIs, `--editor-model`. Only the selected planner receives transcript data. Codex jobs pause at `awaiting_codex` until the session writes a job-specific response and resumes. The job records the provider and model. Keys alone do not enable hosted processing. Dry runs skip hosted services regardless of configuration.
 - **Decision:** `edit this` or **Edit Video** authorizes local processing. Cloud transcription, analysis, or media services require explicit project-level opt-in and must be allowlisted.
 - **Rationale:** A local recording may contain confidential or personal material; editing authorization is not blanket cloud-upload consent.
 - **Consequences:** The system needs local capability checks, a clear cloud opt-in setting, approved processor records, and a safe fallback or blocker when local processing is unavailable.
@@ -179,7 +180,7 @@ This file records decisions that constrain future implementation. New decisions 
 
 ## ID-026: Free Resolve Interchange Fallback
 
-- **Status:** Accepted
+- **Status:** Extended by ID-029.
 - **Decision:** When external Resolve scripting is unavailable, the first test exports a frame-accurate FCPXML timeline for import into regular DaVinci Resolve. The pipeline must not require Resolve Studio for source-grounded cutting.
 - **Rationale:** Timeline interchange is sufficient to validate the analysis and edit plan with the user's existing Resolve edition without requiring a paid control API.
 - **Consequences:** Free-mode execution ends at an importable timeline handoff; the user imports and renders it in Resolve. Automatic Resolve mutation and render monitoring remain available only through a separately configured host integration.
@@ -197,3 +198,13 @@ This file records decisions that constrain future implementation. New decisions 
 - **Decision:** The default FCPXML profile removes discrete non-semantic hesitation tokens such as `uh`, `um`, `erm`, and `hmm`, including an immediately preceding search pause, while preserving expressive vocalizations such as `ah` and `agh`.
 - **Rationale:** The user wants common hesitations removed, but expressive vocalizations can carry delivery and should not become accidental content cuts.
 - **Consequences:** Token-level removal can still create visible jump cuts; future smoothing, room tone, or punch-in handling should reduce their visual impact without restoring the removed hesitation audio. A preceding pause is removed only when it is directly attached to a cuttable hesitation token.
+
+## ID-029: Editable timeline delivery
+
+Accepted on 2026-12-13. The implemented editor exports a Final Cut Pro bundle, a Resolve FCPXML file or both from the same saved plan. This lets users review edits with either application closed during export. The editor validates each selected timeline and checks that dual exports match. FFmpeg can render a preview. The native DRT workflow below supersedes the original bridge-only integration.
+
+## Native Resolve delivery and pause timing
+
+Accepted on 2026-12-17. New jobs default to tight pacing. The deterministic pass runs after content selection and preserves review ranges, audio events, the verified word set and editorial framing. Existing jobs resume with their recorded settings. XML-only mode, Final Cut Pro and dry runs remain available.
+
+Resolve targets use the native DRT exporter by default. A project-scoped Lua script or the authenticated Studio bridge creates a new timeline, applies framing, grades and optionally the saved Fairlight configuration, then calls Resolve’s exporter. On systems without the preset, the FFmpeg profile provides cleaned dialogue in linked media. The validator reads the exported archive to check source frames, record positions, durations, source paths and correction coverage. Only verified jobs are published.

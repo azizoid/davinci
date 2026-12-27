@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Small native Resolve host adapter for the first E2E test."""
+"""Authenticated adapter for native Resolve timeline and project exports."""
 
 import json
 import hmac
@@ -12,6 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import DaVinciResolveScript as dvr_script
+from drt_verify import verify_drt
 
 
 HOST_PROJECT_ROOT = Path(
@@ -31,7 +32,7 @@ def create_bridge_token() -> str:
     return token
 
 
-BRIDGE_TOKEN = create_bridge_token()
+BRIDGE_TOKEN = None
 EXECUTION_LOCK = Lock()
 
 
@@ -120,6 +121,24 @@ def set_frame_rate(project, rate):
     return project.SetSetting("timelineFrameRate", value)
 
 
+def ensure_timeline_size(project, size, new_project):
+    settings = {
+        "timelineResolutionWidth": str(int(size["width"])),
+        "timelineResolutionHeight": str(int(size["height"])),
+    }
+    if new_project:
+        set_settings = getattr(project, "SetSettings", None)
+        if callable(set_settings):
+            set_settings(settings)
+        else:
+            for name, value in settings.items():
+                project.SetSetting(name, value)
+    get_settings = getattr(project, "GetSettings", None)
+    actual = get_settings() if callable(get_settings) else {name: project.GetSetting(name) for name in settings}
+    if any(str(actual.get(name)) != value for name, value in settings.items()):
+        raise RuntimeError("Resolve could not match the requested resolution. Use the exported FCPXML timeline.")
+
+
 def find_timeline(project, name):
     for index in range(1, project.GetTimelineCount() + 1):
         timeline = project.GetTimelineByIndex(index)
@@ -152,12 +171,15 @@ def apply_framing(timeline, segments, reuse):
 
 
 def execute(plan):
-    if plan["schema_version"] != "1.1":
+    native = plan["schema_version"] == "1.2"
+    if not native and plan["schema_version"] != "1.1":
         raise ValueError("Unsupported timeline request version.")
     target = plan["target"]
     source_path = resolve_path(target["source_path"])
     output_path = resolve_path(target["render_path"]) if target.get("render_path") else None
-    project_export_path = resolve_path(target["project_export_path"])
+    project_export_path = resolve_path(target["timeline_export_path" if native else "project_export_path"])
+    if native and (project_export_path.suffix.lower() != ".drt" or project_export_path.exists()):
+        raise ValueError("A new DRT export path is required.")
     project_export_path.parent.mkdir(parents=True, exist_ok=True)
     if not source_path.is_file():
         raise RuntimeError(f"Resolve source does not exist: {source_path}")
@@ -179,9 +201,16 @@ def execute(plan):
                 raise RuntimeError("Resolve could not set the requested timeline frame rate.")
     if not project:
         raise RuntimeError(f"Could not create or load Resolve project: {project_name}")
+    size = target.get("size") if native else target.get("portrait_size")
+    if size:
+        ensure_timeline_size(project, size, project_name not in existing_names)
 
     timeline_name = target["timeline_name"]
     timeline = find_timeline(project, timeline_name)
+    if native and timeline is not None:
+        # A previous attempt may be partially assembled or manually edited.
+        timeline_name += " " + secrets.token_hex(4)
+        timeline = None
     reused = timeline is not None
     if not reused:
         media_pool = project.GetMediaPool()
@@ -191,13 +220,16 @@ def execute(plan):
         timeline = media_pool.CreateEmptyTimeline(timeline_name)
         if timeline is None:
             raise RuntimeError(f"Could not create Resolve timeline: {timeline_name}")
-        project.SetCurrentTimeline(timeline)
+        if not project.SetCurrentTimeline(timeline) or project.GetCurrentTimeline().GetUniqueId() != timeline.GetUniqueId():
+            raise RuntimeError("Could not activate the new Resolve timeline.")
+        if native and plan.get("fairlight_preset") and not project.ApplyFairlightPresetToCurrentTimeline(plan["fairlight_preset"]):
+            raise RuntimeError("Could not apply the requested Fairlight preset.")
         origin = timeline.GetStartFrame()
         clips = [
             {
                 "mediaPoolItem": imported[0],
                 "startFrame": segment["source_start_frame"],
-                "endFrame": segment["source_end_frame"] - 1,
+                "endFrame": segment["source_end_frame"] if native else segment["source_end_frame"] - 1,
                 "recordFrame": origin + segment["timeline_start_frame"],
             }
             for segment in segments
@@ -207,6 +239,29 @@ def execute(plan):
 
     treatments = apply_framing(timeline, segments, reused)
     project.SetCurrentTimeline(timeline)
+    if native:
+        if treatments["skipped_segments"]:
+            raise RuntimeError("Resolve could not apply the planned framing.")
+        items = timeline.GetItemListInTrack("video", 1) or []
+        if len(items) != len(segments) or not all(item.SetCDL(plan["grade"]) for item in items):
+            raise RuntimeError("Resolve could not grade every video clip.")
+        for chapter in plan.get("chapters", []):
+            timeline.AddMarker(chapter["timeline_start_frame"], "Blue", chapter["title"], "", 1)
+        if not project_manager.SaveProject():
+            raise RuntimeError("Resolve did not save its generated project.")
+        temporary = project_export_path.with_name(f"timeline-{secrets.token_hex(8)}.drt")
+        try:
+            if not timeline.Export(str(temporary), resolve.EXPORT_DRT):
+                raise RuntimeError("Resolve could not export a native timeline.")
+            verification = verify_drt(temporary, segments, source_path, require_color=True, require_leveler=bool(plan.get("fairlight_preset")))
+            temporary.replace(project_export_path)
+        finally:
+            temporary.unlink(missing_ok=True)
+        return {
+            "project_name": project_name, "timeline_name": timeline_name,
+            "source_path": str(source_path), "timeline_export_path": str(project_export_path),
+            "verification": verification, "treatments": treatments, "timeline_snapshot": snapshot_timeline(timeline),
+        }
     voice_isolation = {
         "requested": True,
         "applied": False,
@@ -329,6 +384,12 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    print(f"Resolve bridge listening on port {PORT} with token authentication", flush=True)
+    server = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+    BRIDGE_TOKEN = create_bridge_token()
+    print(f"Resolve bridge listening on 127.0.0.1:{PORT} with token authentication", flush=True)
     print(f"Project root: {HOST_PROJECT_ROOT}", flush=True)
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+        TOKEN_PATH.unlink(missing_ok=True)

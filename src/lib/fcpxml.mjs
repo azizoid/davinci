@@ -1,6 +1,7 @@
 import { basename } from "node:path";
 import { pathToFileURL } from "node:url";
 import { sourceFrameCount } from "./plan.mjs";
+import { displayDimensions } from "./probe.mjs";
 
 function gcd(left, right) {
   let a = Math.abs(left);
@@ -36,6 +37,12 @@ function xmlEscape(value) {
 export function createFcpXml(editPlan, probe, options) {
   const rateExpression = editPlan.timeline_timebase;
   const frameDuration = timeFromFrames(1, rateExpression);
+  const { width, height } = displayDimensions(probe.video);
+  // Keep the original media's encoded format separate from the displayed sequence.
+  const rotated = width !== probe.video.width;
+  const originalFormat = rotated
+    ? `\n    <format id="r3" frameDuration="${frameDuration}" width="${probe.video.width}" height="${probe.video.height}" />`
+    : "";
   const sourceFrames = sourceFrameCount(probe);
   const timelineFrames = editPlan.segments.reduce(
     (total, segment) => total + segment.source_end_frame - segment.source_start_frame,
@@ -67,8 +74,8 @@ export function createFcpXml(editPlan, probe, options) {
 <!DOCTYPE fcpxml>
 <fcpxml version="1.10">
   <resources>
-    <format id="r1" frameDuration="${frameDuration}" width="${probe.video.width}" height="${probe.video.height}" />
-    <asset id="r2" name="${xmlEscape(sourceName)}" start="0s" duration="${timeFromFrames(sourceFrames, rateExpression)}" hasVideo="1" hasAudio="1" format="r1">
+    <format id="r1" frameDuration="${frameDuration}" width="${width}" height="${height}" />${originalFormat}
+    <asset id="r2" name="${xmlEscape(sourceName)}" start="0s" duration="${timeFromFrames(sourceFrames, rateExpression)}" hasVideo="1" hasAudio="1" format="${rotated ? "r3" : "r1"}">
       <media-rep kind="original-media" src="${xmlEscape(sourceUrl)}" />
     </asset>
   </resources>

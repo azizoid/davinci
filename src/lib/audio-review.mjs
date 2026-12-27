@@ -99,7 +99,8 @@ function pauseMeasurements(gaps, rate, count, channels) {
     const first = Math.ceil((gap.start_s ?? gap.start_ms / 1000) * rate - 1e-7);
     const end = Math.ceil((gap.end_s ?? gap.end_ms / 1000) * rate - 1e-7);
     const valid = Number.isSafeInteger(first) && Number.isSafeInteger(end) && first >= 0 && end <= count && end > first;
-    return { first, end, peaks: valid ? new Uint16Array(Math.ceil((end - first) / windowSize)) : null };
+    const windows = valid ? Math.ceil((end - first) / windowSize) : 0;
+    return { first, end, peaks: valid ? new Uint16Array(windows) : null, energy: new Float64Array(windows) };
   });
   const ordered = measurements.filter((gap) => gap.peaks).sort((a, b) => a.first - b.first);
   let next = 0;
@@ -108,30 +109,43 @@ function pauseMeasurements(gaps, rate, count, channels) {
     const endFrame = firstFrame + pcm.length / frameBytes;
     while (next < ordered.length && ordered[next].end <= firstFrame) next++;
     for (let i = next; i < ordered.length && ordered[i].first < endFrame; i++) {
-      const { first, end, peaks } = ordered[i];
+      const { first, end, peaks, energy } = ordered[i];
       let start = Math.max(firstFrame, first);
       const stop = Math.min(endFrame, end);
       while (start < stop) {
         const window = Math.floor((start - first) / windowSize);
         const limit = Math.min(first + (window + 1) * windowSize, stop);
         let peak = peaks[window];
-        for (let pos = (start - firstFrame) * frameBytes; pos < (limit - firstFrame) * frameBytes; pos += 2) {
-          peak = Math.max(peak, Math.abs(pcm.readInt16LE(pos)));
+        // Use the loudest channel at each sample. A stereo downmix can hide a reaction.
+        for (let pos = (start - firstFrame) * frameBytes; pos < (limit - firstFrame) * frameBytes; pos += frameBytes) {
+          let sample = 0;
+          for (let channel = 0; channel < channels; channel++) {
+            sample = Math.max(sample, Math.abs(pcm.readInt16LE(pos + 2 * channel)));
+          }
+          peak = Math.max(peak, sample);
+          energy[window] += sample * sample;
         }
         peaks[window] = peak;
         start = limit;
       }
     }
   };
-  const finish = (evidence) => measurements.map(({ first, end, peaks }, index) => {
+  const finish = (evidence) => measurements.map(({ first, end, peaks, energy }, index) => {
     const result = evidence[index];
     if (!peaks) return result;
     let peak = 0;
+    result.activity_levels = [];
     for (const [window, value] of peaks.entries()) {
       peak = Math.max(value, peak);
       if (value <= PAUSE_ACTIVITY_PEAK) continue;
       const start = first + window * windowSize;
-      result.activity_windows.push({ start_ms: start * 1000 / rate, end_ms: Math.min(start + windowSize, end) * 1000 / rate });
+      result.activity_windows.push({
+        start_ms: start * 1000 / rate, end_ms: Math.min(start + windowSize, end) * 1000 / rate,
+      });
+      result.activity_levels.push({
+        peak_dbfs: 20 * Math.log10(value / PCM_FULL_SCALE),
+        rms_dbfs: 10 * Math.log10(energy[window] / Math.min(windowSize, end - start) / PCM_FULL_SCALE ** 2),
+      });
     }
     result.clock_verified = true;
     result.peak_level_dbfs = peak ? 20 * Math.log10(peak / PCM_FULL_SCALE) : null;

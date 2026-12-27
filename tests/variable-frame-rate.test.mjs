@@ -463,7 +463,7 @@ test("the bridge request opens the same VFR media handed off in FCPXML", needsMe
       timeline_snapshot: { start_frame: 0, frame_rate: 30, items },
     }));
   });
-  const delivery = await runEdit(root, { ...options, resolveMode: "bridge", renderFinal: false, resolve: "http://offline-bridge" });
+  const delivery = await runEdit(root, { ...options, resolveMode: "bridge", renderFinal: false, resolve: "http://host.docker.internal:8787" });
   const workspace = jobWorkspace(root, options.project, delivery.job_id);
   const { edit_media: editing } = await json(workspace.manifestPath);
   const timeline = await readFile(delivery.fcpxml_path, "utf8");

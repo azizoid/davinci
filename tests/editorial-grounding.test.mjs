@@ -34,7 +34,7 @@ test("rejects a fabricated phrase in the planner response before compiling a cut
     if (priorKey === undefined) delete process.env.OPENAI_API_KEY;
     else process.env.OPENAI_API_KEY = priorKey;
   });
-  const result = editorial([range(1500, 1900, ["fabricated-phrase"])]);
+  const result = { ...editorial([range(1500, 1900, ["fabricated-phrase"])]), summary: "Selection", warnings: [] };
   t.mock.method(globalThis, "fetch", async () => new Response(JSON.stringify({ output_text: JSON.stringify(result) })));
   await assert.rejects(editor.createEditorialPlan(transcript, observations, probe, "openai"), /keep_ranges.*1500.*1900.*fabricated-phrase/u);
 });

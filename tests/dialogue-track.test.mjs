@@ -8,11 +8,12 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import test from "node:test";
 
 import * as probing from "../src/lib/probe.mjs";
+import { renderFinalMedia } from "../src/lib/render.mjs";
 import { run } from "../src/lib/runtime.mjs";
 
 const cli = fileURLToPath(new URL("../src/cli.mjs", import.meta.url));
 const transcript = fileURLToPath(new URL("fixtures/mock-transcript.json", import.meta.url));
-const env = { ...process.env, WORKSPACE_RIGHTS_ATTESTED: "true", TRANSCRIBER: "mock", EDITOR_PROVIDER: "heuristic", EXPORT_TARGET: "both", RESOLVE_MODE: "fcpxml", OPENAI_API_KEY: "", ELEVENLABS_API_KEY: "" };
+const env = { ...process.env, WORKSPACE_RIGHTS_ATTESTED: "true", TRANSCRIBER: "mock", EDITOR_PROVIDER: "heuristic", EXPORT_TARGET: "both", RESOLVE_MODE: "fcpxml", OPENAI_API_KEY: "", ANTHROPIC_API_KEY: "", ELEVENLABS_API_KEY: "" };
 const streams = [
   { stream_index: 1, audio_ordinal: 0, is_default: false, title: "Scratch" },
   { stream_index: 3, audio_ordinal: 1, is_default: true, title: "Dialogue", language: "eng" },
@@ -164,6 +165,33 @@ test("the CLI delivers matching Final Cut Pro and Resolve timelines for edits an
   }
 });
 
+test("a rotated phone recording stays portrait across both timelines and a preview with punch-ins", { skip: !mediaAvailable }, async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "davinchi-portrait-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const source = join(root, "source.mp4");
+  const landscape = join(root, "landscape.mp4");
+  await run("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30",
+    "-f", "lavfi", "-i", "sine=frequency=600:sample_rate=48000", "-t", "5", "-c:v", "libx264", "-c:a", "aac", landscape]);
+  await run("ffmpeg", ["-v", "error", "-i", landscape, "-c", "copy", "-metadata:s:v:0", "rotate=90", source]);
+  await edit({ root, source });
+  const { manifest } = await currentJob(root);
+  const xml = await readFile(manifest.delivery.fcpxml_path, "utf8");
+  assert.equal(xml, await readFile(join(manifest.delivery.final_cut_pro_path, "Info.fcpxml"), "utf8"));
+  assert.match(xml, /<format id="r1" [^>]*width="180" height="320"/u);
+  assert.match(xml, /<sequence format="r1"/u);
+  const outputPath = join(root, "preview.mp4");
+  const probe = await probing.probeMedia(source);
+  await renderFinalMedia({
+    sourcePath: source, outputPath, probe, projectAssetsPath: join(root, "assets"),
+    plan: { source_timebase: "30/1", timeline_timebase: "30/1", segments: [
+      { source_start_frame: 0, source_end_frame: 60, framing: { scale: 1 } },
+      { source_start_frame: 70, source_end_frame: 130, framing: { scale: 1.15 } },
+    ] },
+  });
+  const { video } = await probing.probeMedia(outputPath);
+  assert.deepEqual([video.width, video.height, video.rotation], [180, 320, 0]);
+});
+
 test("selects only the requested timeline and keeps that choice through resume and replan", { skip: !mediaAvailable }, async (t) => {
   const inputs = await fixture(t);
   const { root } = inputs;
@@ -208,6 +236,10 @@ test("the CLI rejects invalid or missing export targets and target overrides on 
     await assert.rejects(run(process.execPath, [cli, ...args], { env }), /target.*final-cut-pro.*resolve.*both/iu);
   }
   await assert.rejects(run(process.execPath, [cli, "resume", "--target", "resolve"], { env }), /saved export target/iu);
+});
+
+test("a missing argument cannot consume the offline flag", async () => {
+  await assert.rejects(run(process.execPath, [cli, "edit", "--mock-transcript", "--dry-run"], { env }), /--mock-transcript requires a value/u);
 });
 
 test("a fresh edit can switch dialogue on the same source", { skip: !mediaAvailable }, async (t) => {

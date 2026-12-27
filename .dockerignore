@@ -1,4 +1,6 @@
 .git
+.qmd
+.superpowers
 .env
 .DS_Store
 /.work

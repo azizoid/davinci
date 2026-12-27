@@ -1,23 +1,21 @@
 # Autonomous AI Video Editing
 
-Drop your recording into **Videos**, then open the project in Codex and say **“Edit this video.”** [Start here for the first edit](START-HERE.md).
+Drop your recording into **Videos**, then open the project in Codex or Claude Code and say **“Edit this video.”** [Start here for the first edit](START-HERE.md).
 
 The editor runs through Docker and exports an editable timeline to Final Cut Pro, DaVinci Resolve, or both, including cuts, punch-ins, and chapter markers. Add `--captions` for a separate SRT file or `--render-final` for an MP4 preview.
 
-## First E2E Slice
-
-The current implementation performs:
+## Editing pipeline
 
 1. Source copy and media probing in Docker.
 2. Analysis-audio extraction with FFmpeg in Docker.
 3. ElevenLabs Scribe v2 transcription with optional source-specific vocabulary hints.
 4. Compact transcript and observation view for the editorial planner.
 5. Structured content selection for hook, context, main points, redundancy, tangents, and conclusion.
-6. Safe filler, repetition, and pause cleanup within selected content.
-7. A saved frame-aware edit plan that drives the FCPXML, optional preview, and Resolve bridge.
-8. Speaker-paced cut timing, AI chapter data, optional captions, and private execution artifacts.
+6. Shortening quiet gaps within retained takes using word timestamps and all channels of the chosen dialogue track.
+7. A saved frame-accurate edit plan for the XML handoffs, native timeline, optional captions and preview.
+8. For Resolve, dialogue cleanup and a color correction based on retained frames, followed by native DRT export and archive validation.
 
-The editorial planner uses a hosted text model. Only transcript text, timestamps, and observations are sent to it; the raw video stays local.
+For normal edits, ElevenLabs receives the analysis audio and any vocabulary hints. The selected planner receives transcript text, timestamps and observations. In Codex mode these enter the active Codex session. In API mode the editor calls OpenAI or Anthropic directly. The raw video stays local. Use [an offline dry run](#dry-run) to test the pipeline without sending anything to a provider.
 
 ## Set Up And Run The Editor
 
@@ -26,7 +24,7 @@ The editorial planner uses a hosted text model. Only transcript text, timestamps
 - Final Cut Pro for Mac with FCPXML 1.10 support, or DaVinci Resolve, to open the timeline
 - Docker Desktop running
 - An ElevenLabs API key with Speech to Text access
-- An OpenAI API key with Responses API access for editorial planning
+- A signed-in Codex session with access to the project folder, or an OpenAI or Anthropic API key for editorial planning
 - One raw video with an audio track
 - Permission to process the recording
 
@@ -48,34 +46,62 @@ Existing setups with `HOST_PROJECT_ROOT` keep using that folder unless `DAVINCHI
 
 ### Configure The Project
 
-Run these commands from the repository root:
+For a new checkout, create a local configuration without overwriting existing keys.
 
 ```sh
-cp .env.example .env
+cp -n .env.example .env
+chmod 600 .env
 ```
 
-Edit `.env`. You must set the API key and confirm the workspace rights attestation:
-
-```env
-ELEVENLABS_API_KEY=your_elevenlabs_key
-OPENAI_API_KEY=your_openai_key
-WORKSPACE_RIGHTS_ATTESTED=true
-```
-
-These values already have defaults and normally do not need to be changed:
+For hosted editing, set up transcription and confirm recording rights in `.env`. The ElevenLabs key needs Speech to Text access.
 
 ```env
 TRANSCRIBER=elevenlabs
-LANGUAGE_CODE=
+ELEVENLABS_API_KEY=your_elevenlabs_key
+WORKSPACE_RIGHTS_ATTESTED=true
+```
+
+Choose one `EDITOR_PROVIDER` in the same file. Launching the command in Codex respects this setting. The editor never switches providers on failure.
+
+**Direct Codex** uses the session you already have open. Sign in with ChatGPT in Codex and open the project folder locally. Leave both planner API keys blank. ElevenLabs transcription still requires its own key.
+
+```env
+EDITOR_PROVIDER=codex
+```
+
+Ask Codex to edit the recording. It reads a private request file, selects takes and chapters, writes the decisions and resumes the job. The session's normal usage limits apply. The editor makes no separate model API request and never needs your ChatGPT credentials. Choose the model in Codex. The editor ignores the API model settings in this mode.
+
+**Anthropic Claude** uses the [Messages API](https://platform.claude.com/docs/en/api/messages/create). Use an Anthropic API key with access to the [selected model](https://platform.claude.com/docs/en/models/overview).
+
+```env
+EDITOR_PROVIDER=anthropic
+ANTHROPIC_API_KEY=your_anthropic_key
+ANTHROPIC_MODEL=claude-sonnet-5-5
+```
+
+**OpenAI** uses a **Restricted** [OpenAI project key](https://platform.openai.com/api-keys) with **Responses API → Write** (`api.responses.write`). The editor only calls `POST /v1/responses` with `store: false`. Leave other permissions at **None**. **List models → Read** is optional for manual discovery. The project role must also allow [creating responses](https://developers.openai.com/api/docs/guides/terraform/service-accounts) and the project must have access to the selected model.
+
+```env
 EDITOR_PROVIDER=openai
-EDITOR_MODEL=gpt-5.6
+OPENAI_API_KEY=your_openai_key
+EDITOR_MODEL=gpt-6.3-astra
+```
+
+Both API model settings are optional and default to the values shown above. The timeout covers each hosted request through the end of its response, with a default of 15 minutes. A timeout ends the job without automatically resubmitting a billable request.
+
+```env
+LANGUAGE_CODE=
+PROVIDER_TIMEOUT_MS=900000
 EXPORT_TARGET=both
+PACING=tight
+RESOLVE_MODE=drt
+RESOLVE_VOICE=ffmpeg
 RESOLVE_BRIDGE_URL=http://host.docker.internal:8787
 ```
 
 Set `LANGUAGE_CODE=eng` when the recording is English, or use the appropriate ISO language code for another known language.
 
-`WORKSPACE_RIGHTS_ATTESTED=true` means you confirmed that you have permission to process the supplied media. Never commit `.env` or put the API key in source control.
+`WORKSPACE_RIGHTS_ATTESTED=true` confirms you have permission to process recordings in this workspace, including sharing the audio and transcript with the configured services. It grants no account or device permissions. Never commit `.env` or put an API key in source control.
 
 Drop your source video directly into **Videos**:
 
@@ -91,7 +117,11 @@ The source is copied unchanged into `projects/<video-slug>/raw/` under the data 
 
 ### Export an editable timeline
 
-New edits export both timelines by default. To choose a preferred editor, set `EXPORT_TARGET=final-cut-pro` or `EXPORT_TARGET=resolve` in `.env`. Use `EXPORT_TARGET=both` to export both timelines. With the default `RESOLVE_MODE=fcpxml`, you can run the export with both apps closed.
+New edits target both editors by default. Set `EXPORT_TARGET=resolve` or `EXPORT_TARGET=final-cut-pro` to choose just one. Native Resolve exports require a running Resolve instance. For XML alone with both applications closed, choose `--resolve-mode fcpxml` or a Final Cut Pro target.
+
+For **Resolve on Mac**, run `node host/install-resolve.mjs` from the checkout on the Mac after configuring the data folder. Open a project at the recording’s frame rate. Choose **Workspace > Scripts > Start AI Edit** once. Leave the project open. The script processes jobs for this project until you switch projects, quit Resolve or reach four hours. Select the command again for another session. [Resolve setup and troubleshooting](host/README.md) covers the optional Fairlight preset and Studio bridge.
+
+The default `--pacing tight` shortens verified quiet gaps from 480 ms, or 560 ms after sentence endings. It aims to retain about 245 ms between words, 300 ms after commas and 380 ms between sentences. Frame rounding, minimum shot lengths, transients, audio events and protected review ranges can leave longer pauses. Use `--pacing natural` for the older cadence-based timing. The editor checks that the pacing pass preserves every selected word and keeps punch-ins stable within each take.
 
 From the repository root:
 
@@ -100,12 +130,24 @@ docker compose build
 docker compose run --rm editor edit
 ```
 
+To change the planner for one edit or revision, pass `--editor-provider`. API planners also accept `--editor-model`. Each new planning run uses the current configuration unless you override it. The job records the chosen provider and model, using `active-session` for Codex. Resume keeps that choice.
+
+```sh
+docker compose run --rm editor edit --editor-provider codex
+docker compose run --rm editor edit --editor-provider anthropic
+docker compose run --rm editor replan --project my-video --job JOB_ID --editor-provider anthropic --editor-model claude-opus-5-5
+```
+
+Replace `my-video` and `JOB_ID` with the project and job you want to revise. Use `--editor-provider openai` to run a revision with OpenAI or `--editor-provider codex` to have Codex reconsider the cached transcript.
+
 To override the setting for one run, use `docker compose run --rm editor edit --target final-cut-pro`, substituting `resolve` or `both` as needed. The command prints the path for each selected editor.
 
 - **Final Cut Pro** — choose **File > Import > XML**, select the **timeline.fcpxmld** bundle, then choose a destination library if prompted. Open the imported project in its event to continue editing. [Apple’s XML import guide](https://support.apple.com/guide/final-cut-pro/verdbd66ae/mac)
-- **DaVinci Resolve** — choose **File > Import Timeline > FCPXML** and select **resolve/timeline.fcpxml**.
+- **DaVinci Resolve** — the Lua command creates a new timeline in the open project. To bring it into another project, import **resolve/timeline.drt**. Keep the referenced media available. The separate `resolve/timeline.fcpxml` carries cuts, framing and chapters.
 
-To also create an optional MP4 preview, pass `--render-final`. Treat this as a convenience preview; the FCPXML timeline is the editable deliverable.
+The native DRT uses one editable CDL grade across the recording, based on brightness and neutral colors from up to five retained frames. The automatic grade targets SDR. Use XML for HDR footage. With `RESOLVE_VOICE=ffmpeg` the pipeline copies video without re-encoding and processes dialogue into a linked 48 kHz PCM MOV. Keep `resolve/dialogue-*.mov` with that edit. With `RESOLVE_VOICE=fairlight`, the native timeline links to editing media and applies the [saved Dialogue Leveler configuration](host/README.md) to A1. Check **Fairlight > A1 > Inspector > Track**.
+
+Pass `--render-final` to create a separate FFmpeg preview with its own audio processing. Render the DRT inside Resolve to include its grade and Fairlight settings.
 
 For a specific source:
 
@@ -121,7 +163,7 @@ docker compose run --rm editor edit --source /workspace/Videos/your-video.mov --
 
 The analysis WAV uses the selected dialogue track. For multitrack recordings, the editable timeline and preview use its full-quality copy in `projects/<video-slug>/media/<job-id>/edit.mov`. Run a fresh `edit` to change the track.
 
-Both exports link to media in the project’s `raw/` or `media/` folder. Keep the referenced files accessible to the editing app. Final Cut Pro must support the linked media’s container and codecs. [Supported media formats](https://support.apple.com/guide/final-cut-pro/ver2833f855/mac)
+Both XML exports link to media in the project’s `raw/` or `media/` folder. Keep the referenced files accessible to the editing app. For recordings with a 90° or 270° rotation tag, the timeline and preview follow the displayed orientation. Final Cut Pro must support the linked media’s container and codecs. [Supported media formats](https://support.apple.com/guide/final-cut-pro/ver2833f855/mac)
 
 If planning stops after saving `plan/editorial-plan.json`, resume that job without retranscribing or calling the planner again:
 
@@ -129,9 +171,21 @@ If planning stops after saving `plan/editorial-plan.json`, resume that job witho
 docker compose run --rm editor resume --project <video-slug> --job <job-id>
 ```
 
+**Continuing a Codex job.** Both `edit` and `replan` stop at `awaiting_codex` after saving verified analysis. The command exits and prints paths on your computer and the exact resume command. The project instructions in [AGENTS.md](AGENTS.md) tell Codex to finish the job in the same session. A standalone Terminal command cannot start that session. If interrupted, give Codex the printed instructions or run the same resume command to see the paths again.
+
+The request in `analysis/codex-request.md` includes the editorial rules, job ID, phrase IDs and word timing. Codex writes `plan/codex-response.json` with the matching `job_id`, `keep_ranges`, `remove_ranges`, `review_ranges`, `chapters`, `summary` and `warnings`. Resume checks the saved media and transcript and validates the selection with the same checks as API plans. If a response is rejected, correct that file and resume the same job. After acceptance, the editor saves `plan/editorial-plan.json` and subsequent resumes use that plan. Use `replan` for further changes.
+
 Subtitles are optional. If a requested SRT fails validation, the editor delivers the timeline and records a warning in `delivery.json`. Word boundaries are checked on every edit. New revisions inherit the caption setting, and `replan --captions` enables it for a revision.
 
-Resume uses the job's saved delivery settings. It prints the existing output paths for a completed job. Use `replan --project <video-slug> --job <job-id>` to make a new FCPXML revision with the recorded track and cached transcription. Revisions inherit the saved target, or use the configured default for older jobs without that setting. Add `--target` to choose another editor for the revision. For older jobs with multiple audio tracks, replan checks that the saved analysis WAV matches the current selection before reusing its transcription.
+Resume uses the job's saved delivery settings. It prints the existing output paths for a completed job. An interrupted job from before target selection resumes with Resolve and keeps any Final Cut Pro bundle recorded in its delivery.
+
+Use `replan --project <video-slug> --job <job-id>` to make a new revision with the recorded track and cached transcription. Revisions inherit the saved target, or use the configured default for older jobs without that setting. Add `--target` to choose another editor for the revision. For older jobs with multiple audio tracks, replan checks that the saved analysis WAV matches the current selection before reusing its transcription. If verification fails on a normal job, replan can request a new transcription.
+
+To apply a new pace and native finish to an existing verified selection without calling either provider, run the following command. The new job keeps the source and review decisions. An invalid cache stops the revision.
+
+```sh
+docker compose run --rm editor replan --project my-video --job JOB_ID --reuse-editorial --resolve-mode drt --pacing tight
+```
 
 ### Optional Studio Bridge
 
@@ -153,7 +207,7 @@ docker compose run --rm -e RESOLVE_MODE=bridge editor edit --target resolve --so
 
 Bridge mode creates and saves an editable Resolve project and timeline, then applies native Voice Isolation to audio track 1 at 70%. It does not render an MP4 unless `--render-final` is added. If Voice Isolation is unavailable in the installed edition or version, the timeline is still created and the command reports that the effect was skipped.
 
-The current profile preserves the speaker's measured cadence and selects coherent thought-level content. FCPXML, the FFmpeg preview, and bridge mode read the saved cuts and punch-ins from `plan/edit-plan.json`. Chapter titles are written to `chapters.json`. FCPXML includes chapter markers, and previews include chapter cards. Bridge mode records whether Resolve applied the requested punch-ins and Voice Isolation.
+FCPXML, the FFmpeg preview, and bridge mode read the saved cuts and punch-ins from `plan/edit-plan.json`. Chapter titles are written to `chapters.json`. FCPXML includes chapter markers, and previews include chapter cards. Bridge mode records whether Resolve applied the requested punch-ins and Voice Isolation.
 
 The planner reviews word timestamps and neighboring gaps. Clear cleanup is applied, while ambiguous passages remain in the editable timeline and are recorded as review decisions rather than causing the run to fail. Word-labeled waveform images are saved under each job's `analysis/audio-cut-reviews/` folder. Filler words and repetitions are not removed by an unconditional post-processing rule.
 
@@ -173,7 +227,9 @@ projects/your-video/
 |   |-- delivery.json                 # output inventory and status
 |   |-- assets/chapter-*.txt
 |   |-- final-cut-pro/timeline.fcpxmld # when Final Cut Pro is selected
-|   `-- resolve/timeline.fcpxml        # when Resolve is selected
+|   |-- resolve/timeline.drt           # native Resolve delivery
+|   |-- resolve/dialogue-*.mov         # linked media in FFmpeg voice mode
+|   `-- resolve/timeline.fcpxml        # Resolve XML handoff
 `-- .work/<job-id>/
     |-- analysis/editorial-view.md
     |-- plan/editorial-plan.json
@@ -185,40 +241,37 @@ The `.work/` directory contains private analysis, plans, and Resolve execution a
 
 For variable-frame-rate recordings, the editor makes a constant-frame-rate ProRes MOV and uses it for the timeline, captions, and preview. It uses the recording's nominal rate when it matches a standard edit rate, otherwise it uses 30 fps. The ProRes copy can take substantially more space than the original. Keep `media/<job-id>/edit.mov` alongside the original for as long as any published timeline references it. Constant-frame-rate recordings with a single audio track can be edited directly from the original.
 
-**Handoff ready** means the FCPXML source reference and clip timing passed checks against the saved edit plan. When both editors are selected, the exporter also checks that the two timelines match. Import the timeline in your editing app to review playback. Bridge mode verifies the observed audio and video cuts before publishing. Preview and Resolve render checks confirm audio and video streams and compare duration with the plan.
+**Resolve DRT verified** means the exported archive contains the planned V1 and A1 timing and source paths, color corrections on every video clip and, in Fairlight mode, the expected Dialogue Leveler state. Review the cut and sound in Resolve before publishing a video.
+
+**Handoff ready** means the editor parsed the written XML and checked its structure, media link, frame rate, dimensions, clip timing, punch-ins and chapter markers against the source and saved plan. When both editors are selected, it also compares the two timelines byte for byte. Import the timeline in your editing app to review playback. Bridge mode verifies the observed audio and video cuts before publishing. Preview and Resolve render checks confirm audio and video streams and compare duration with the plan.
 
 ### Dry Run
 
-To test probing, audio extraction, artifact generation, and planning without ElevenLabs or Resolve, use the fixture transcript:
+With Docker running, the image built and rights confirmed, test the pipeline offline even when all keys are present.
 
 ```sh
-docker compose run --rm \
-  -e WORKSPACE_RIGHTS_ATTESTED=true \
-  -e TRANSCRIBER=mock \
-  -e EDITOR_PROVIDER=heuristic \
-  editor edit \
-  --source /workspace/Videos/your-video.mov \
-  --dry-run \
-  --mock-transcript /workspace/tests/fixtures/mock-transcript.json
+docker compose run --rm editor edit --source /workspace/Videos/your-video.mov --dry-run
 ```
 
-The dry run does not create a Resolve project or render a video.
+The dry run keeps the entire video by default. Add `--mock-transcript /workspace/tests/fixtures/mock-transcript.json` to exercise word timing. The editor saves test timelines and analysis locally. It skips hosted requests, the Resolve bridge, rendering and publication as the latest edit. Run a fresh `edit` for hosted processing. Only `edit` accepts `--dry-run`.
+
+To run the test suite, use `docker compose run --rm --entrypoint npm editor test`. For local development outside Docker, run `npm ci` with Node.js 22 or newer and install FFmpeg, FFprobe and Python 3 for media and DRT checks.
 
 ### Troubleshooting
 
 - `ELEVENLABS_API_KEY is required`: check `.env` and rerun Compose from the repository root.
-- `OPENAI_API_KEY is required`: add the editorial-model key to `.env`; the normal run cannot apply content-selection rules without it.
+- If an editorial key is missing, check `EDITOR_PROVIDER` and any `--editor-provider` override. Choose `codex` for the active session, or add `ANTHROPIC_API_KEY` for Anthropic or `OPENAI_API_KEY` for OpenAI in `.env`.
 - `No video found`: drop an `.mp4`, `.mov`, `.m4v`, `.mkv`, or `.avi` file into **Videos**.
 - `More than one video`: tell Codex the filename or use `--source` with the container path `/workspace/Videos/<file>`.
-- `Could not connect to DaVinci Resolve`: this only applies to `RESOLVE_MODE=bridge`; use the default `fcpxml` mode with regular Resolve.
+- `Could not connect to DaVinci Resolve`: check the optional Studio bridge. In Resolve Free, use **Start AI Edit** and stop any stale bridge process.
 - `FCPXML import cannot find media`: check that Compose and your editing app can access the configured data folder. If you moved it after exporting, relink the media in the app.
-- The default path uses a Free-compatible FCPXML handoff. The direct native Resolve bridge is optional and remains a separate integration path.
+- If the DRT export times out, check the project rate and preset in Resolve. Start the script and run the printed `resume` command to finish the saved job.
 
 ## Directories
 
 - `specs/`: product requirements, editorial policy, workflow, architecture decisions, and unresolved questions.
 - `src/`: containerized intake, probing, transcription, observation, planning, and Resolve bridge client code.
-- `host/`: native macOS Resolve scripting bridge.
+- `host/`: Resolve menu script, DRT archive checks and optional Studio bridge.
 - `Videos/`: drop folder and default location for recordings, assets, job history, and deliverables.
 - `tests/`: planner and artifact tests.
 

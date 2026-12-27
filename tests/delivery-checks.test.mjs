@@ -61,6 +61,37 @@ test("FCPXML check reads the written file and catches clip timing drift", async 
   await assert.rejects(verifyFcpXml(path, plan, source, 160), /clip ranges/u);
 });
 
+test("validates the sequence, source, framing and chapters of a rotated Final Cut bundle", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "davinchi-fcpxml-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const path = join(directory, "Info.fcpxml");
+  const media = { ...probe, video: { ...probe.video, rotation: -90 } };
+  const edit = { ...plan, chapters: [{ segment_index: 1, source_frame: 125, title: 'A & "B"' }] };
+  const xml = createFcpXml(edit, media, { hostSourcePath: source, projectName: "Rotated" });
+  assert.match(xml, /<format id="r1" [^>]*width="1080" height="1920"/u);
+  assert.match(xml, /<sequence format="r1"/u);
+  assert.match(xml, /<format id="r3" [^>]*width="1920" height="1080"/u);
+  const check = () => verifyFcpXml(undefined, edit, source, 160, path, media);
+  await writeFile(path, xml);
+  assert.equal((await check()).clips, 2);
+  for (const [needle, replacement, error] of [
+    ["</spine>", "", /Malformed FCPXML/u],
+    ['frameDuration="1001/30000s"', 'frameDuration="1/25s"', /frame rate/u],
+    ['sequence format="r1"', 'sequence format="missing"', /format reference/u],
+    ['sequence format="r1"', 'sequence format="r3"', /dimensions/u],
+    ['width="1080"', 'width="1920"', /dimensions/u],
+    [/<adjust-transform [^>]+\/>/u, "", /framing/u],
+    [/<chapter-marker [^>]+\/>/u, "", /chapter markers/u],
+    ['value="A &amp;', 'value="C &amp;', /chapter markers/u],
+    ["<!DOCTYPE fcpxml>", '<!DOCTYPE fcpxml SYSTEM "file:///unused">', /doctype/u],
+  ]) {
+    const damaged = xml.replace(needle, replacement);
+    assert.notEqual(damaged, xml);
+    await writeFile(path, damaged);
+    await assert.rejects(check(), error);
+  }
+});
+
 test("Resolve snapshot comparison normalizes the timeline start and rejects drift", () => {
   const origin = 108000;
   const result = {
@@ -87,7 +118,7 @@ test("Resolve snapshot comparison normalizes the timeline start and rejects drif
   assert.throws(() => verifyResolveSnapshot(result, plan, fps), /Resolve video clip 2 differs/u);
 });
 
-const captionProbe = { ...probe, format: { duration_s: 3.003 }, video: { ...probe.video, fps_expression: rate, frames: 90 }, audio: { sample_rate: 48000 } };
+const captionProbe = { ...probe, format: { duration_s: 3.003 }, video: { ...probe.video, width: 160, height: 90, fps_expression: rate, frames: 90 }, audio: { sample_rate: 48000 } };
 const captionPlan = {
   ...plan,
   schema_version: "1.1",
@@ -207,6 +238,18 @@ test("delivers an edit without generating captions by default", verifiedJobOptio
   assert.ok(output.outputs.includes("resolve/timeline.fcpxml"));
   assert.ok(!output.outputs.includes("captions.srt"));
   await assert.rejects(readFile(join(workspace.outputPath, "captions.srt")), { code: "ENOENT" });
+});
+
+test("resuming a legacy job without a saved target or delivery keeps the Resolve-only export", verifiedJobOptions, async (t) => {
+  const { workspace, resume } = await captionJob(t);
+  const job = JSON.parse(await readFile(workspace.manifestPath, "utf8"));
+  delete job.settings.export_target;
+  await writeJson(workspace.manifestPath, job);
+  const delivery = await resume();
+  assert.ok(delivery.fcpxml_path);
+  assert.equal(delivery.final_cut_pro_path, undefined);
+  const inventory = JSON.parse(await readFile(join(workspace.outputPath, "delivery.json"), "utf8"));
+  assert.ok(!inventory.outputs.includes("final-cut-pro/timeline.fcpxmld"));
 });
 
 test("writes and verifies opted-in captions when the first assembly compiles", verifiedJobOptions, async (t) => {

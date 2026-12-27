@@ -1,3 +1,4 @@
+import { tightenPauses } from "./pacing.mjs";
 import { parseRational } from "./runtime.mjs";
 import { assertWholeWords, classifySourceWords, keptTranscriptWords, mergeFrameIntervals, subtractFrameIntervals, wordMilliseconds, wordSafeRemovalFrames } from "./word-safe.mjs";
 
@@ -107,6 +108,7 @@ export function buildObservations(transcript, probe, pauseEvidence = []) {
           clock_verified: verified,
           peak_level_dbfs: verified ? measurement.peak_level_dbfs : null,
           activity_windows: activity,
+          activity_levels: verified ? measurement.activity_levels : undefined,
         },
         protection_reasons: protection,
       });
@@ -360,14 +362,26 @@ export function buildEditPlan(transcript, observations, probe, identifiers, edit
     reason: `Preserve this passage in the timeline for human review: ${range.reason}`,
     observation_ids: range.phrase_ids || [],
   }));
-  const heuristic = buildRemovalDecisions(observations, { allowSpeechCleanup: !editorialPlan });
+  const tight = identifiers.pacing === "tight";
+  const heuristic = buildRemovalDecisions(observations, { allowSpeechCleanup: !editorialPlan })
+    .filter((decision) => !tight || decision.reason_code !== "excessive_dead_air");
   const proposals = [...omittedDecisions, ...explicitDecisions, ...heuristic];
   const { decisions, skipped, removals } = resolveRemovalProposals(proposals, reviewFrames, transcript, probe, frameLimit);
   const sourceRanges = subtractFrameIntervals({ start_frame: 0, end_frame: frameLimit }, removals);
 
+  const { parts, cuts } = tight
+    ? tightenPauses(sourceRanges, observations, reviewFrames, transcript, probe.video.fps)
+    : { parts: sourceRanges, cuts: [] };
+  for (const { start_frame, end_frame, gap_id } of cuts) {
+    decisions.push({
+      id: `decision-${gap_id}`, action: "remove", reason_code: "tighten_pause", source_id: "source-001",
+      start_frame, end_frame, start_ms: toMs(start_frame), end_ms: toMs(end_frame),
+      reason: "Shorten a measured quiet gap between kept words.", observation_ids: [gap_id], confidence: 1,
+    });
+  }
   const segments = [];
   let timelineStart = 0;
-  for (const range of sourceRanges) {
+  for (const range of parts) {
     const startMs = toMs(range.start_frame);
     const endMs = toMs(range.end_frame);
     segments.push({
@@ -400,52 +414,74 @@ export function buildEditPlan(transcript, observations, probe, identifiers, edit
     ...reviewDecisions,
   ];
 
-  const editPlan = upgradeEditPlan({
-    schema_version: "1.0",
+  // Choose punch-ins once per editorial shot, never once per pause.
+  const shots = sourceRanges.map((range) => ({ source_start_frame: range.start_frame, source_end_frame: range.end_frame }));
+  const framing = frameShots(shots, probe.video.fps);
+  const editPlan = {
+    schema_version: "1.1",
     plan_id: identifiers.jobId,
     source_timebase: probe.video.fps_expression,
     timeline_timebase: probe.video.fps_expression,
     segments,
-    chapters: mapChapters(editorialPlan?.chapters || [], segments, probe),
+    chapters: withSourceFrame(mapChapters(editorialPlan?.chapters || [], segments, probe), segments),
     review_ranges: reviewRanges,
     omitted_enhancements: [],
-  });
+  };
+  let shot = 0;
+  for (const segment of editPlan.segments) {
+    while (framing[shot].source_end_frame <= segment.source_start_frame) shot++;
+    segment.framing = framing[shot].framing;
+  }
+  const keptWords = keptTranscriptWords(transcript, editPlan, probe);
+  if (cuts.length) {
+    const original = keptTranscriptWords(transcript, { segments: framing }, probe);
+    if (original.length !== keptWords.length || original.some((word, i) => word !== keptWords[i])) {
+      throw new Error("Pause shortening would change the selected words.");
+    }
+  }
   return {
     decisionList: {
       schema_version: "1.0",
       decision_pass_id: identifiers.jobId,
-      profile: "no-broll-v1",
+      profile: tight ? "tight" : "no-broll-v1",
       decisions: decisionsWithKeep,
       skipped_removals: skipped,
       editorial: editorialMetadata,
     },
     editPlan,
-    keptWords: keptTranscriptWords(transcript, editPlan, probe),
-    removedIntervals: removals.map((range) => ({ start_ms: toMs(range.start_frame), end_ms: toMs(range.end_frame) })),
+    keptWords,
+    removedIntervals: mergeFrameIntervals([...removals, ...cuts]).map((range) => ({ start_ms: toMs(range.start_frame), end_ms: toMs(range.end_frame) })),
   };
 }
 
-export function upgradeEditPlan(plan) {
-  if (plan.schema_version === "1.1") return plan;
-  if (plan.schema_version !== "1.0") throw new Error("Unsupported edit plan version.");
-  const minimumDuration = Math.ceil(parseRational(plan.timeline_timebase) * 3);
+function frameShots(segments, fps) {
+  const minimumDuration = Math.ceil(fps * 3);
   let scale = 1;
   let established = false;
-  const segments = plan.segments.map((segment) => {
+  return segments.map((segment) => {
     if (segment.source_end_frame - segment.source_start_frame >= minimumDuration) {
       if (established) scale = scale === 1 ? 1.15 : 1;
       established = true;
     }
     return { ...segment, framing: { scale } };
   });
-  const chapters = (plan.chapters || []).map((chapter) => {
+}
+
+export function upgradeEditPlan(plan) {
+  if (plan.schema_version === "1.1") return plan;
+  if (plan.schema_version !== "1.0") throw new Error("Unsupported edit plan version.");
+  const segments = frameShots(plan.segments, parseRational(plan.timeline_timebase));
+  return { ...plan, schema_version: "1.1", segments, chapters: withSourceFrame(plan.chapters, segments) };
+}
+
+function withSourceFrame(chapters, segments) {
+  return (chapters || []).map((chapter) => {
     const segment = segments[chapter.segment_index];
     return {
       ...chapter,
       source_frame: segment.source_start_frame + chapter.timeline_start_frame - segment.timeline_start_frame,
     };
   });
-  return { ...plan, schema_version: "1.1", segments, chapters };
 }
 
 function mapChapters(chapters, segments, probe) {

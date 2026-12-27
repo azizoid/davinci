@@ -9,5 +9,8 @@
   "scripts": {
     "edit": "node src/cli.mjs edit",
     "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "@xmldom/xmldom": "0.9.12"
   }
 }
