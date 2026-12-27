@@ -10,7 +10,7 @@ import { DRT, dialogueFile, finishResolve, resolveVoice, verifyNative } from "./
 import { buildCodexRequest, buildEditorialView, createEditorialPlan, finalizeEditorialPlan, validateRanges } from "./editor.mjs";
 import { editorialSettings } from "./editorial-providers.mjs";
 import { prepareEditMedia } from "./edit-media.mjs";
-import { createFcpXml } from "./fcpxml.mjs";
+import { createFcpXml, FINAL_CUT_BUNDLE } from "./fcpxml.mjs";
 import { buildEditPlan, buildObservations, buildPauseCandidates, buildSrt, pictureDurationSeconds, upgradeEditPlan } from "./plan.mjs";
 import { extractAnalysisAudio, probeAudioAlignment, probeMedia, probeVideoTiming, selectDialogueTrack } from "./probe.mjs";
 import { discoverMusicTrack, renderFinalMedia } from "./render.mjs";
@@ -21,7 +21,6 @@ import { jobIdentifiers, jobWorkspace, publishJob, readJob, storeSource, verifyJ
 
 const VIDEO_EXTENSIONS = new Set([".mp4", ".mov", ".m4v", ".mkv", ".avi"]);
 const RESOLVE_TIMELINE = "resolve/timeline.fcpxml";
-const FINAL_CUT_BUNDLE = "final-cut-pro/timeline.fcpxmld";
 const FINAL_CUT_XML = join(FINAL_CUT_BUNDLE, "Info.fcpxml");
 
 function requireMediaRights() {
@@ -562,6 +561,7 @@ async function deliver(root, workspace, job, analysis, editorialPlan, bridgeOver
 
   const delivery = {
     job_id: job.job_id,
+    project_id: job.project_id,
     mode,
     status: settings.dry_run ? "dry_run" : "handoff_ready",
     ...(resolveXml && { fcpxml_path: join(hostOutputPath, RESOLVE_TIMELINE) }),

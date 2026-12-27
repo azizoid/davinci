@@ -157,6 +157,7 @@ test("the CLI delivers matching Final Cut Pro and Resolve timelines for edits an
     const bundle = join(output, "final-cut-pro", "timeline.fcpxmld");
     assert.equal(job.delivery.final_cut_pro_path, bundle);
     assert.ok(stdout.includes(`Final Cut Pro timeline: ${bundle}`));
+    assert.ok(stdout.includes("Optional Mac import: node host/import-final-cut.mjs"));
     const inventory = JSON.parse(await readFile(join(output, "delivery.json"), "utf8"));
     assert.ok(inventory.outputs.includes("final-cut-pro/timeline.fcpxmld"));
     const xml = await readFile(join(bundle, "Info.fcpxml"), "utf8");
@@ -205,6 +206,7 @@ test("selects only the requested timeline and keeps that choice through resume a
     const output = join(project, "edits", jobId);
     const inventory = JSON.parse(await readFile(join(output, "delivery.json"), "utf8"));
     assert.equal(manifest.settings.export_target, target);
+    assert.equal(stdout.includes(`node host/import-final-cut.mjs --project source --job ${jobId}`), target === "final-cut-pro");
     for (const [editor, file, key, label] of [
       ["final-cut-pro", "final-cut-pro/timeline.fcpxmld", "final_cut_pro_path", "Final Cut Pro timeline"],
       ["resolve", "resolve/timeline.fcpxml", "fcpxml_path", "Resolve timeline handoff"],

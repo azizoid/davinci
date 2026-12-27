@@ -6,6 +6,8 @@ After `git pull`, open the updated project folder in a new local Codex session. 
 
 For direct Codex editing, replace the existing `EDITOR_PROVIDER=openai` line in `.env` with `EDITOR_PROVIDER=codex`. Keep your ElevenLabs key and your other settings. If you prefer to leave the file unchanged, ask Codex to use `--editor-provider codex` for each edit and revision.
 
+For Final Cut Pro on Mac, set `EXPORT_TARGET=final-cut-pro` or name Final Cut Pro in your request. Codex uses Node.js 22 or newer on the Mac to open your finished edit. You can skip the Resolve setup.
+
 Older setups use `RESOLVE_MODE=fcpxml`. This produces an XML timeline you can import into Resolve. To create a timeline directly in the open Resolve project, set `RESOLVE_MODE=drt`, run `node host/install-resolve.mjs` on your Mac and follow the [Resolve instructions](host/README.md).
 
 ## Where to put your video
@@ -39,12 +41,14 @@ See the [setup guide](README.md#configure-the-project) for key permissions and m
 
 Ask Codex for an edit in the open project.
 
-> Edit my-video.mp4 in this Codex session and give me a DaVinci Resolve timeline with subtitles.
+> Edit my-video.mp4 in this Codex session, remove false starts and long pauses, and open the timeline in Final Cut Pro.
 
 Codex handles the plan and resumes the job for you. If you started the command in Terminal and see `awaiting_codex`, paste the printed instructions into Codex in this folder and ask it to finish that job. Keep your keys in `.env`.
 
 Choose your default in `.env` with `EXPORT_TARGET=final-cut-pro`, `EXPORT_TARGET=resolve`, or `EXPORT_TARGET=both`. You can also name the editing app in your request or pass `--target` to the edit command for a single run. To try Claude for one edit, use `docker compose run --rm editor edit --editor-provider anthropic` with your Anthropic API key configured.
 
-In Final Cut Pro, choose **File > Import > XML** and select `timeline.fcpxmld`. For Resolve, the finished timeline opens in the active project. Import `resolve/timeline.drt` to open it again later. Keep the linked media in place. Pass `--resolve-mode fcpxml` to work with Resolve closed or `--pacing natural` for more space between words. The timelines are saved under `DAVINCHI_DATA_DIR` if configured, or inside **Videos** by default. Ask for subtitles if you also want an SRT file.
+For Final Cut Pro, Codex sends the finished timeline to the **AI Edits** library in **Movies**. The project is named `AI Edit - JOB_ID`. Allow access if macOS asks. Keep the linked media in place. Ask for files only to skip opening the app. If you need to import manually, use **File > Import > XML** and select `timeline.fcpxmld`. [Import details](README.md#automatic-final-cut-pro-import)
+
+For Resolve, the finished timeline opens in the active project. Import `resolve/timeline.drt` to open it again later. Pass `--resolve-mode fcpxml` to work with Resolve closed or `--pacing natural` for more space between words. The timelines are saved under `DAVINCHI_DATA_DIR` if configured, or inside **Videos** by default. Ask for subtitles if you also want an SRT file.
 
 The editor preserves your original recording. Git ignores your recordings and edit files. See [where files live](README.md#where-your-files-live) for an option to keep your data outside the project folder.

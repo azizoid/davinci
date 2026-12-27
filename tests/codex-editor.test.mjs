@@ -5,6 +5,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { submitFinalCutImport } from "../host/final-cut.mjs";
 import { editorialSettings } from "../src/lib/editorial-providers.mjs";
 import { runEdit, runReplan, runResume } from "../src/lib/pipeline.mjs";
 import { run, writeJson } from "../src/lib/runtime.mjs";
@@ -148,9 +149,19 @@ test("CLI prints usable Codex paths and a resume command, then accepts the answe
   const responsePath = join(workspace.planPath, "codex-response.json");
   assert.ok(output.includes(responsePath));
   assert.ok(output.includes(`resume --project welcome --job ${job}`));
-  assert.doesNotMatch(output, /delivery status/u);
+  assert.doesNotMatch(output, /delivery status|import-final-cut/u);
   await writeJson(responsePath, response(job));
   const done = await invoke("resume", "--project", "welcome", "--job", job);
   assert.match(done, /handoff ready/u);
   assert.match(done, /timeline.fcpxmld/u);
+  assert.ok(done.includes(`node host/import-final-cut.mjs --project welcome --job ${job}`));
+  const submitted = await submitFinalCutImport({
+    root, project: "welcome", jobId: job, libraryPath: join(root, "AI Edits.fcpbundle"),
+  }, async (_command, args) => {
+    const xml = await readFile(join(args[2], "Info.fcpxml"), "utf8");
+    assert.ok(xml.includes(`<project name="AI Edit - ${job}">`));
+  });
+  assert.equal(submitted.status, "submitted");
+  const dryRun = await invoke("edit", "--dry-run", "--source", source, "--target", "final-cut-pro");
+  assert.doesNotMatch(dryRun, /import-final-cut/u);
 });

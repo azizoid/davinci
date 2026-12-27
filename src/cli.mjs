@@ -1,7 +1,7 @@
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { loadDotEnv, redactProviderSecrets } from "./lib/runtime.mjs";
+import { loadDotEnv, redactProviderSecrets, slugify } from "./lib/runtime.mjs";
 import { runEdit, runReplan, runResume } from "./lib/pipeline.mjs";
 
 const PROJECT_ROOT = process.env.PROJECT_ROOT || resolve(fileURLToPath(new URL("..", import.meta.url)));
@@ -32,7 +32,14 @@ async function main() {
   console.log(`[${result.job_id}] delivery status: ${result.status.replaceAll("_", " ")}`);
   if (result.drt_path) console.log(`[${result.job_id}] Resolve DRT: ${result.drt_path}`);
   if (result.fcpxml_path) console.log(`[${result.job_id}] Resolve timeline handoff: ${result.fcpxml_path}`);
-  if (result.final_cut_pro_path) console.log(`[${result.job_id}] Final Cut Pro timeline: ${result.final_cut_pro_path}`);
+  if (result.final_cut_pro_path) {
+    console.log(`[${result.job_id}] Final Cut Pro timeline: ${result.final_cut_pro_path}`);
+    if (result.status !== "dry_run") {
+      const project = slugify(result.project_id ?? options.project);
+      const action = result.fcpxml_path ? "Optional Mac import" : "Codex on Mac, run after delivery";
+      console.log(`[${result.job_id}] ${action}: node host/import-final-cut.mjs --project ${project} --job ${result.job_id}`);
+    }
+  }
   if (result.project_export_path) console.log(`[${result.job_id}] Resolve project export: ${result.project_export_path}`);
   if (result.render_path) console.log(`[${result.job_id}] rendered: ${result.render_path}`);
   for (const warning of result.warnings || []) console.warn(warning);

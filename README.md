@@ -23,6 +23,7 @@ For normal edits, ElevenLabs receives the analysis audio and any vocabulary hint
 
 - Final Cut Pro for Mac with FCPXML 1.10 support, or DaVinci Resolve, to open the timeline
 - Docker Desktop running
+- Node.js 22 or newer on the Mac for automatic Final Cut Pro import
 - An ElevenLabs API key with Speech to Text access
 - A signed-in Codex session with access to the project folder, or an OpenAI or Anthropic API key for editorial planning
 - One raw video with an audio track
@@ -142,7 +143,7 @@ Replace `my-video` and `JOB_ID` with the project and job you want to revise. Use
 
 To override the setting for one run, use `docker compose run --rm editor edit --target final-cut-pro`, substituting `resolve` or `both` as needed. The command prints the path for each selected editor.
 
-- **Final Cut Pro** — choose **File > Import > XML**, select the **timeline.fcpxmld** bundle, then choose a destination library if prompted. Open the imported project in its event to continue editing. [Apple’s XML import guide](https://support.apple.com/guide/final-cut-pro/verdbd66ae/mac)
+- **Final Cut Pro** — [Codex on Mac can open the finished timeline](#automatic-final-cut-pro-import). For manual import, choose **File > Import > XML** and select **timeline.fcpxmld**. [Apple’s XML import guide](https://support.apple.com/guide/final-cut-pro/verdbd66ae/mac)
 - **DaVinci Resolve** — the Lua command creates a new timeline in the open project. To bring it into another project, import **resolve/timeline.drt**. Keep the referenced media available. The separate `resolve/timeline.fcpxml` carries cuts, framing and chapters.
 
 The native DRT uses one editable CDL grade across the recording, based on brightness and neutral colors from up to five retained frames. The automatic grade targets SDR. Use XML for HDR footage. With `RESOLVE_VOICE=ffmpeg` the pipeline copies video without re-encoding and processes dialogue into a linked 48 kHz PCM MOV. Keep `resolve/dialogue-*.mov` with that edit. With `RESOLVE_VOICE=fairlight`, the native timeline links to editing media and applies the [saved Dialogue Leveler configuration](host/README.md) to A1. Check **Fairlight > A1 > Inspector > Track**.
@@ -165,7 +166,23 @@ The analysis WAV uses the selected dialogue track. For multitrack recordings, th
 
 Both XML exports link to media in the project’s `raw/` or `media/` folder. Keep the referenced files accessible to the editing app. For recordings with a 90° or 270° rotation tag, the timeline and preview follow the displayed orientation. Final Cut Pro must support the linked media’s container and codecs. [Supported media formats](https://support.apple.com/guide/final-cut-pro/ver2833f855/mac)
 
-If planning stops after saving `plan/editorial-plan.json`, resume that job without retranscribing or calling the planner again:
+### Automatic Final Cut Pro import
+
+Open the repository in a local Codex session on the Mac with Final Cut Pro and Node.js 22 or newer. Ask Codex to edit for Final Cut Pro or set `EXPORT_TARGET=final-cut-pro`. Codex runs the Mac import step automatically after delivery. Ask for files only to skip it. With `both`, explicitly ask Codex to open Final Cut Pro. Dry runs skip import.
+
+The Mac helper checks the completed job, timeline and linked media. It sends a separate copy with [Apple's import options](https://developer.apple.com/documentation/professional-video-applications/import-options) targeting `~/Movies/AI Edits.fcpbundle`. Final Cut Pro can create the library if needed. To use a different library, set `FINAL_CUT_LIBRARY` in `.env` to an absolute path ending in `.fcpbundle` in an existing folder. Keep the linked media available.
+
+Docker alone prints the command for the Mac. For an existing delivery, run it from the repository root using the actual project and job ID.
+
+```sh
+node host/import-final-cut.mjs --project my-video --job JOB_ID
+```
+
+“Submitted” means macOS accepted the request. Look for `AI Edit - JOB_ID` in Final Cut Pro to confirm import. Permissions or conflicts can require a response. Repeating the command skips an already submitted job. If Final Cut Pro rejected the import and the project is missing, append `--retry` to submit again. This step uses no provider calls.
+
+### Resume or revise an edit
+
+If planning stops after saving `plan/editorial-plan.json`, resume that job without retranscribing or calling the planner again.
 
 ```sh
 docker compose run --rm editor resume --project <video-slug> --job <job-id>

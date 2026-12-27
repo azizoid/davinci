@@ -49,6 +49,9 @@ export async function readJob(workspace) {
   if (job.schema_version !== "1.0" || job.job_id !== workspace.jobId || job.project_id !== workspace.projectSlug) {
     throw new Error(`Job manifest does not match ${workspace.jobId} or uses an unsupported version.`);
   }
+  if (job.delivery && (job.delivery.job_id !== job.job_id || (job.delivery.project_id ?? job.project_id) !== job.project_id)) {
+    throw new Error("Saved delivery does not match its job manifest.");
+  }
   return job;
 }
 
