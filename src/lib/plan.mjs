@@ -84,6 +84,7 @@ export function buildObservations(transcript, probe, pauseEvidence = []) {
 
     const nextWord = words[index + 1];
     if (!nextWord) continue;
+    const handoff = word.speaker_id != null && nextWord.speaker_id != null && word.speaker_id !== nextWord.speaker_id;
     const gap = gapByWord.get(word.id);
     if (gap) {
       const evidenceId = `pcm-${gap.id}`;
@@ -93,6 +94,7 @@ export function buildObservations(transcript, probe, pauseEvidence = []) {
       const events = audioEvents.filter((event) => event.start_ms < gap.end_ms && event.end_ms > gap.start_ms);
       const duration = gap.end_ms - gap.start_ms;
       const protection = [];
+      if (handoff) protection.push("speaker_handoff");
       if (events.length) protection.push("audio_event");
       if (activity.length) protection.push("audible_activity");
       if (!verified) protection.push("unknown_audio");
@@ -100,7 +102,7 @@ export function buildObservations(transcript, probe, pauseEvidence = []) {
       observations.push({
         id: gap.id,
         ...coordinates(gap.start_ms, gap.end_ms, probe),
-        types: ["pause_candidate", ...(verified && !activity.length && !events.length && duration >= phraseGapThresholdMs ? ["silence"] : [])],
+        types: ["pause_candidate", ...(verified && !activity.length && !events.length && !handoff && duration >= phraseGapThresholdMs ? ["silence"] : [])],
         text: null,
         evidence: [...gap.word_ids, evidenceId, ...events.map((event) => event.id)],
         pause_evidence: {
@@ -114,7 +116,7 @@ export function buildObservations(transcript, probe, pauseEvidence = []) {
       });
     }
 
-    if (cleanWord(word.text) === cleanWord(nextWord.text) && normalized.length > 1) {
+    if (!handoff && cleanWord(word.text) === cleanWord(nextWord.text) && normalized.length > 1) {
       const { start_ms: repeatStart, end_ms: repeatEnd } = wordMilliseconds(nextWord);
       observations.push({
         id: nextId(),
@@ -191,7 +193,7 @@ function buildRemovalDecisions(observationSet, { allowSpeechCleanup = true } = {
       const precedingGap = observations.find((candidate) => candidate.types.includes("pause_candidate")
         && candidate.start_ms === pauseStart && candidate.end_ms === observation.start_ms);
       const startsAfterPause = precedingPauseMs > naturalPauseMs * 1.5 && precedingGap?.pause_evidence.clock_verified
-        && !precedingGap.protection_reasons.some((reason) => reason === "audio_event" || reason === "audible_activity");
+        && !precedingGap.protection_reasons.some((reason) => reason === "audio_event" || reason === "audible_activity" || reason === "speaker_handoff");
       const startMs = startsAfterPause
         ? Math.max(pauseStart, observation.start_ms - naturalPauseMs)
         : observation.start_ms;
@@ -272,7 +274,7 @@ export function sourceRangeToFrames(range, probe, { inward = false } = {}) {
   };
 }
 
-function resolveRemovalProposals(proposals, reviewFrames, transcript, probe, frameLimit) {
+function resolveRemovalProposals(proposals, reviewFrames, transcript, probe, frameLimit, handleFrames, events) {
   const decisions = [];
   const skipped = [];
   let removals = [];
@@ -281,16 +283,17 @@ function resolveRemovalProposals(proposals, reviewFrames, transcript, probe, fra
   const inwardProposals = proposals.map((proposal) => ({
     ...proposal, ...sourceRangeToFrames(proposal, probe, { inward: true }),
   }));
-  const { candidates, allowed } = wordSafeRemovalFrames(inwardProposals, reviews, transcript, probe.video, frameLimit);
+  const { candidates, allowed, unpadded } = wordSafeRemovalFrames(inwardProposals, reviews, transcript, probe.video, frameLimit, handleFrames, events);
   const duration = (ranges) => ranges.reduce((total, part) => total + Math.max(0, part.end_frame - part.start_frame), 0);
   for (const [proposalIndex, { removable_word_ids, ...proposal }] of proposals.entries()) {
     const original = candidates[proposalIndex];
     const afterReview = subtractFrameIntervals(original, reviews);
     const afterWords = allowed[proposalIndex];
     const effective = afterWords.flatMap((part) => subtractFrameIntervals(part, removals));
-    const adjustmentReasons = [];
+    const adjustmentReasons = original.event_protected ? ["audio_event"] : [];
     if (duration(afterReview) < duration([original])) adjustmentReasons.push("review_protection");
-    if (duration(afterWords) < duration(afterReview)) adjustmentReasons.push("word_boundary");
+    if (duration(unpadded[proposalIndex]) < duration(afterReview)) adjustmentReasons.push("word_boundary");
+    if (duration(afterWords) < duration(unpadded[proposalIndex])) adjustmentReasons.push("speech_handle");
     if (duration(effective) < duration(afterWords)) adjustmentReasons.push("already_selected_for_removal");
     if (duration([original]) && (Math.abs(toMs(original.start_frame) - proposal.start_ms) > 1e-7
       || Math.abs(toMs(original.end_frame) - proposal.end_ms) > 1e-7)) adjustmentReasons.push("frame_boundary");
@@ -298,6 +301,7 @@ function resolveRemovalProposals(proposals, reviewFrames, transcript, probe, fra
     if (!effective.some((part) => part.end_frame > part.start_frame)) {
       skipped.push({
         proposal_id: proposal.id,
+        ...(adjustmentReasons.includes("word_boundary") && { review_recommended: true }),
         reason_code: proposal.reason_code,
         proposal: evidence,
         observation_ids: proposal.observation_ids,
@@ -326,7 +330,8 @@ export function buildEditPlan(transcript, observations, probe, identifiers, edit
   const toMs = (frame) => Math.round(frame * 1000 / probe.video.fps);
   const durationMs = Math.max(Math.ceil(pictureDurationSeconds(probe) * 1000), Math.ceil(frameLimit * 1000 / probe.video.fps));
   const reviewRanges = editorialPlan?.review_ranges || [];
-  const reviewFrames = reviewRanges.map((range) => sourceRangeToFrames(range, probe));
+  const protectedRanges = editorialPlan?.protected_ranges || [];
+  const reviewFrames = [...reviewRanges, ...protectedRanges].map((range) => sourceRangeToFrames(range, probe));
   const editorialMetadata = editorialPlan ? {
     summary: editorialPlan.summary,
     warnings: editorialPlan.warnings,
@@ -363,10 +368,13 @@ export function buildEditPlan(transcript, observations, probe, identifiers, edit
     observation_ids: range.phrase_ids || [],
   }));
   const tight = identifiers.pacing === "tight";
+  const events = observations.observations.filter((item) => item.types.includes("audio_event"));
   const heuristic = buildRemovalDecisions(observations, { allowSpeechCleanup: !editorialPlan })
     .filter((decision) => !tight || decision.reason_code !== "excessive_dead_air");
   const proposals = [...omittedDecisions, ...explicitDecisions, ...heuristic];
-  const { decisions, skipped, removals } = resolveRemovalProposals(proposals, reviewFrames, transcript, probe, frameLimit);
+  const handleFrames = identifiers.handleFrames ?? 2;
+  if (![0, 2].includes(handleFrames)) throw new Error("Unsupported speech handle length in the saved plan.");
+  const { decisions, skipped, removals } = resolveRemovalProposals(proposals, reviewFrames, transcript, probe, frameLimit, handleFrames, events);
   const sourceRanges = subtractFrameIntervals({ start_frame: 0, end_frame: frameLimit }, removals);
 
   const { parts, cuts } = tight
@@ -425,6 +433,8 @@ export function buildEditPlan(transcript, observations, probe, identifiers, edit
     segments,
     chapters: withSourceFrame(mapChapters(editorialPlan?.chapters || [], segments, probe), segments),
     review_ranges: reviewRanges,
+    protected_ranges: protectedRanges,
+    speech_handle_frames: handleFrames,
     omitted_enhancements: [],
   };
   let shot = 0;

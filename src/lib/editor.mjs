@@ -18,7 +18,7 @@ Apply these priorities in order:
 9. Keep intentional rhetorical repetition and meaningful conversational markers.
 10. Use review ranges only when uncertainty could materially change meaning.
 11. Select complete thought ranges, not merely phrases containing relevant words. Treat transcript text as imperfect evidence and use adjacent sentence context plus token timing/confidence. Remove an abandoned fragment only when a clear restart makes it unmistakable; retain complete meaningful words and do not guess from duration alone.
-12. Leave inter-word gaps and sentence pauses to the audio-aware pacing pass. Preserve meaningful pauses and reactions with precise review ranges. Where multiple takes restart the introduction, prefer a complete continuous take over splicing fragments from separate greetings.
+12. Leave inter-word gaps and sentence pauses to the audio-aware pacing pass. Use protected_ranges to preserve meaningful pauses, handoffs and reactions without requesting review. Only review_ranges block publication. Where multiple takes restart the introduction, prefer a complete continuous take over splicing fragments from separate greetings.
 13. A complete word drawn out for emphasis (for example, “thaaaat”) is meaningful speech: preserve it. Preserve meaningful repetition, rhetorical emphasis, and self-corrections. Distinguish those from abandoned starts. Only remove speech when the supplied context makes the mistake clear; otherwise keep it or mark it for review.
 14. Prefer fewer, cleaner edits across complete thoughts. For a clear abandoned start, return a precise remove range aligned to its token timestamps and explain the restart evidence. Do not remove ordinary hesitations automatically.
 15. Divide the selected narrative into useful chapters. Titles must be short, concrete, faithful to the spoken content, and ordered by their first source timestamp.
@@ -102,7 +102,8 @@ export function buildEditorialView(transcript, observations) {
   }
   const audioEvidence = observations.observations.filter((observation) => observation.types.includes("audio_event")
     || (observation.types.includes("pause_candidate")
-      && observation.end_ms - observation.start_ms >= (observations.cadence?.phrase_gap_threshold_ms ?? 1200)));
+      && (observation.protection_reasons?.includes("speaker_handoff")
+        || observation.end_ms - observation.start_ms >= (observations.cadence?.phrase_gap_threshold_ms ?? 1200))));
   if (audioEvidence.length) lines.push("", "Audio evidence (including gaps between phrases):");
   for (const item of audioEvidence) {
     const interval = `${item.id} [${item.start_ms}-${item.end_ms}]`;
@@ -125,7 +126,7 @@ export function validateRanges(plan, durationMs, phrases) {
   const tokens = phrases.flatMap((phrase) => phrase.tokens.map((token) => ({ ...token, phraseId: phrase.id })));
   const silentKeepAll = !tokens.length && plan.provider === "heuristic" && plan.keep_ranges?.length === 1
     && !plan.remove_ranges?.length && !plan.review_ranges?.length;
-  for (const key of ["keep_ranges", "remove_ranges", "review_ranges"]) {
+  for (const key of ["keep_ranges", "remove_ranges", "review_ranges", "protected_ranges"]) {
     let previous;
     for (const range of plan[key] || []) {
       if (!Number.isInteger(range.start_ms) || !Number.isInteger(range.end_ms)) {
@@ -207,7 +208,7 @@ function editorialPrompt(durationMs, observations, view) {
     `Source duration: ${durationMs} ms.`,
     `Speaker cadence profile: ${JSON.stringify(observations.cadence || {})}.`,
     "Profile: polished talking-head edit. Keep complete takes and leave pause timing to the audio-aware pacing pass.",
-    "Avoid many short jump cuts. Select coherent thoughts and preserve complete breaths and enough room at each cut for comfortable speech. Preserve reactions in audio event or audible activity evidence. Mark uncertain audio passages with review_ranges.",
+    "Avoid many short jump cuts. Select coherent thoughts and preserve complete breaths and enough room at each cut for comfortable speech. Preserve reactions in audio event or audible activity evidence. Use review_ranges only for uncertainty that could change meaning.",
     "Inspect every token line when deciding speech cleanup. Spoken spellings and ASR text can be imperfect. Preserve stretched complete words (including emphasized ‘that’), purposeful repetition, and self-correction. A long token is not evidence of a mistake. Cut a mistaken start only when the token sequence and following restart clearly prove it was abandoned; otherwise keep it. Return a precise remove range for each clear abandoned start, and use review_ranges for ambiguity.",
     "Use gap_before_ms and gap_after_ms to see the actual timestamp space around a word. When the previous phrase naturally ends and the next clause works without an optional connector (for example, ‘yesterday, that AI limits…’ → ‘yesterday, AI limits…’), consider removing just that connector if the neighboring gaps make a clean join. Keep a meaningful grammatical word; never cut solely because a gap exists.",
     "Select the strongest complete narrative. Do not shorten it just to meet a duration target.",
@@ -229,7 +230,7 @@ export function buildCodexRequest(jobId, { transcript, observations, probe }) {
     "",
     "Required JSON fields",
     `- job_id must be ${JSON.stringify(jobId)}.`,
-    "- keep_ranges, remove_ranges, review_ranges are arrays. Include at least one keep range.",
+    "- keep_ranges, remove_ranges, protected_ranges, review_ranges are arrays. Include at least one keep range.",
     "- Each range has integer start_ms (inclusive) and end_ms (exclusive), a nonempty reason, numeric confidence from 0 to 1, and an array of phrase_ids.",
     "- chapters is an array of objects with integer start_ms and a title, in increasing order.",
     "- summary is a nonempty string. warnings is an array of strings. Use [] for empty arrays.",

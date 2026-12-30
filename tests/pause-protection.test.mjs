@@ -327,3 +327,74 @@ test("keeps passed QC when resuming an interrupted publish", verifiedJobOptions,
   assert.equal(pauseCheck?.status, "passed");
   assert.deepEqual({ ...resumedQc, checks: resumedQc.checks.filter((check) => check !== pauseCheck) }, qc);
 });
+
+test("speaker changes protect turns in both pacing modes and prevent false repetitions", () => {
+  const transcript = transcriptWith();
+  const [before, after] = transcript.words;
+  before.speaker_id = "one";
+  after.speaker_id = "two";
+  after.text = before.text;
+  const evidence = plan.buildPauseCandidates(transcript).map((gap) => ({ ...gap, clock_verified: true, activity_windows: [] }));
+  const observations = plan.buildObservations(transcript, probe, evidence);
+  assert.match(buildEditorialView(transcript, observations).markdown, /speaker_handoff/);
+  assert.ok(!observations.observations.some((item) => item.types.includes("repetition")));
+  for (const pacing of ["natural", "tight"]) {
+    const result = plan.buildEditPlan(transcript, observations, probe, { ...identifiers, pacing }, editorial());
+    assert.deepEqual(result.removedIntervals, []);
+  }
+  delete after.speaker_id;
+  const fallback = plan.buildObservations(transcript, probe, evidence);
+  assert.equal(plan.buildEditPlan(transcript, fallback, probe, identifiers, editorial()).removedIntervals.length, 1);
+});
+
+test("protected beats survive pacing without a meaning review", async (t) => {
+  const { transcript, observations } = await observe(t, {});
+  const result = plan.buildEditPlan(transcript, observations, probe, identifiers, editorial({ protected_ranges: [reviewedReaction] }));
+  assert.deepEqual(result.removedIntervals, []);
+  assert.deepEqual(result.editPlan.review_ranges, []);
+  assert.deepEqual(result.editPlan.protected_ranges, [reviewedReaction]);
+});
+
+test("ambiguous edits stay private even when resuming an interrupted publish", verifiedJobOptions, async (t) => {
+  const { root, workspace } = await makeVerifiedJob(t, {
+    project: "demo", words: transcriptWith().words, rate: "25", frames: 225, duration: 9,
+  });
+  const phrase_ids = ["phrase-000001", "phrase-000002"];
+  await writeJson(join(workspace.planPath, "editorial-plan.json"), editorial({
+    keep_ranges: [{ start_ms: 0, end_ms: 9000, phrase_ids }],
+    review_ranges: [{ ...reviewedReaction, phrase_ids }],
+  }));
+  const job = JSON.parse(await readFile(workspace.manifestPath, "utf8"));
+  job.settings.render_final = true;
+  job.settings.resolve_mode = "bridge";
+  await writeJson(workspace.manifestPath, job);
+  const resume = () => runResume(root, { project: "demo", job: workspace.jobId });
+  const draft = await resume();
+  assert.equal(draft.status, "review_required");
+  assert.equal(draft.draft_path, join(workspace.jobPath, "review-draft"));
+  assert.match(await readFile(join(draft.draft_path, "resolve/timeline.fcpxml"), "utf8"), /REVIEW DRAFT/);
+  // Legacy jobs wrote the public inventory and media before ready_to_publish.
+  const delivery = { job_id: job.job_id, status: "preview_verified", outputs: ["final.mp4"] };
+  await writeJson(join(workspace.outputPath, "delivery.json"), delivery);
+  await writeFile(join(workspace.outputPath, "final.mp4"), "prior render");
+  await writeJson(join(workspace.projectPath, "project.json"), { latest_job_id: job.job_id, latest_edit_path: workspace.editPath });
+  await writeJson(workspace.manifestPath, { ...job, state: "ready_to_publish", delivery });
+  assert.deepEqual(await resume(), draft);
+  const saved = JSON.parse(await readFile(workspace.manifestPath));
+  assert.equal(saved.state, "review_required");
+  assert.equal(saved.delivery, undefined);
+  const archive = join(workspace.jobPath, "withdrawn-output");
+  assert.equal(await readFile(join(archive, "final.mp4"), "utf8"), "prior render");
+  assert.deepEqual(JSON.parse(await readFile(join(archive, "previous-delivery.json"))), delivery);
+  await assert.rejects(readFile(join(archive, "delivery.json")), { code: "ENOENT" });
+  await assert.rejects(readFile(join(workspace.projectPath, "project.json")), { code: "ENOENT" });
+  await assert.rejects(readFile(join(workspace.outputPath, "delivery.json")), { code: "ENOENT" });
+  await assert.rejects(readFile(join(workspace.outputPath, "final.mp4")), { code: "ENOENT" });
+
+  // A retry must leave another job's publication and the archived files intact.
+  const published = { latest_job_id: "another-job", latest_edit_path: "edits/another-job" };
+  await writeJson(join(workspace.projectPath, "project.json"), published);
+  assert.deepEqual(await resume(), draft);
+  assert.deepEqual(JSON.parse(await readFile(join(workspace.projectPath, "project.json"))), published);
+  assert.equal(await readFile(join(archive, "final.mp4"), "utf8"), "prior render");
+});
