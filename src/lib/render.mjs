@@ -11,6 +11,12 @@ const RENDER_SAMPLE_RATE = 48000;
 // afftdn delays audio by two 12.5 ms hops; feed silence through it to recover the picture tail.
 const DENOISE_DELAY_SAMPLES = 1200;
 
+export function clipFades(samples) {
+  const length = Math.min(Math.round(0.012 * RENDER_SAMPLE_RATE), Math.floor(samples / 2));
+  if (!length) return "anull";
+  return `afade=t=in:ss=0:ns=${length},afade=t=out:ss=${samples - length}:ns=${length}`;
+}
+
 export function voiceFilter(dialogue) {
   return `${dialogue.filter},apad=pad_len=${DENOISE_DELAY_SAMPLES},` +
     `highpass=f=75,lowpass=f=15000,afftdn=nr=8:nf=-48:tn=1,` +
@@ -60,8 +66,8 @@ export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, pr
   );
 
   segments.forEach((segment, index) => {
-    const startSeconds = (segment.source_start_frame / framesPerSecond).toFixed(6);
-    const endSeconds = (segment.source_end_frame / framesPerSecond).toFixed(6);
+    const startSample = Math.round(segment.source_start_frame * RENDER_SAMPLE_RATE / framesPerSecond);
+    const endSample = Math.round(segment.source_end_frame * RENDER_SAMPLE_RATE / framesPerSecond);
     const videoFilters = [
       `trim=start_frame=${segment.source_start_frame}:end_frame=${segment.source_end_frame}`,
       "setpts=PTS-STARTPTS",
@@ -89,8 +95,8 @@ export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, pr
     filterParts.push(`[0:${alignment.video_stream_index}]${videoFilters.join(",")}[v${index}]`);
 
     filterParts.push(
-      `[clean${index}]atrim=start=${startSeconds}:end=${endSeconds},asetpts=PTS-STARTPTS,` +
-      `afade=t=in:st=0:d=0.012,afade=t=out:st=${Math.max(0.01, endSecondsFromFrames(segment, framesPerSecond) - 0.012).toFixed(6)}:d=0.012[a${index}]`,
+      `[clean${index}]atrim=start_sample=${startSample}:end_sample=${endSample},asetpts=PTS-STARTPTS,` +
+      `${clipFades(endSample - startSample)}[a${index}]`,
     );
   });
 

@@ -39,6 +39,7 @@ export function tightenPauses(ranges, observations, reviews, transcript, fps) {
   const words = new Map(transcript.words.map((word) => [word.id, word]));
   const gaps = observations.observations.filter((gap) => gap.types.includes("pause_candidate")
     && gap.pause_evidence?.clock_verified && !gap.protection_reasons.includes("audio_event")
+    && !gap.protection_reasons.includes("speaker_handoff")
     && !reviews.some((review) => review.start_frame < gap.end_frame && review.end_frame > gap.start_frame));
   const parts = [];
   const cuts = [];

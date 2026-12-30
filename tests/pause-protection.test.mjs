@@ -327,3 +327,55 @@ test("keeps passed QC when resuming an interrupted publish", verifiedJobOptions,
   assert.equal(pauseCheck?.status, "passed");
   assert.deepEqual({ ...resumedQc, checks: resumedQc.checks.filter((check) => check !== pauseCheck) }, qc);
 });
+
+test("speaker changes protect turns in both pacing modes and prevent false repetitions", () => {
+  const transcript = transcriptWith();
+  const [before, after] = transcript.words;
+  before.speaker_id = "one";
+  after.speaker_id = "two";
+  after.text = before.text;
+  const evidence = plan.buildPauseCandidates(transcript).map((gap) => ({ ...gap, clock_verified: true, activity_windows: [] }));
+  const observations = plan.buildObservations(transcript, probe, evidence);
+  assert.match(buildEditorialView(transcript, observations).markdown, /speaker_handoff/);
+  assert.ok(!observations.observations.some((item) => item.types.includes("repetition")));
+  for (const pacing of ["natural", "tight"]) {
+    const result = plan.buildEditPlan(transcript, observations, probe, { ...identifiers, pacing }, editorial());
+    assert.deepEqual(result.removedIntervals, []);
+  }
+  delete after.speaker_id;
+  const fallback = plan.buildObservations(transcript, probe, evidence);
+  assert.equal(plan.buildEditPlan(transcript, fallback, probe, identifiers, editorial()).removedIntervals.length, 1);
+});
+
+test("protected beats survive pacing without a meaning review", async (t) => {
+  const { transcript, observations } = await observe(t, {});
+  const result = plan.buildEditPlan(transcript, observations, probe, identifiers, editorial({ protected_ranges: [reviewedReaction] }));
+  assert.deepEqual(result.removedIntervals, []);
+  assert.deepEqual(result.editPlan.review_ranges, []);
+  assert.deepEqual(result.editPlan.protected_ranges, [reviewedReaction]);
+});
+
+test("ambiguous edits stay private even when resuming an interrupted publish", verifiedJobOptions, async (t) => {
+  const { root, workspace } = await makeVerifiedJob(t, {
+    project: "demo", words: transcriptWith().words, rate: "25", frames: 225, duration: 9,
+  });
+  const phrase_ids = ["phrase-000001", "phrase-000002"];
+  await writeJson(join(workspace.planPath, "editorial-plan.json"), editorial({
+    keep_ranges: [{ start_ms: 0, end_ms: 9000, phrase_ids }],
+    review_ranges: [{ ...reviewedReaction, phrase_ids }],
+  }));
+  const job = JSON.parse(await readFile(workspace.manifestPath, "utf8"));
+  job.settings.render_final = true;
+  job.settings.resolve_mode = "bridge";
+  await writeJson(workspace.manifestPath, job);
+  const resume = () => runResume(root, { project: "demo", job: workspace.jobId });
+  const draft = await resume();
+  assert.equal(draft.status, "review_required");
+  assert.equal(draft.draft_path, join(workspace.jobPath, "review-draft"));
+  assert.match(await readFile(join(draft.draft_path, "resolve/timeline.fcpxml"), "utf8"), /REVIEW DRAFT/);
+  await writeJson(workspace.manifestPath, { ...job, state: "ready_to_publish", delivery: { job_id: job.job_id, status: "handoff_ready" } });
+  assert.deepEqual(await resume(), draft);
+  assert.equal(JSON.parse(await readFile(workspace.manifestPath)).state, "review_required");
+  for (const path of [join(workspace.projectPath, "project.json"), join(workspace.outputPath, "delivery.json"),
+    join(workspace.outputPath, "final.mp4")]) await assert.rejects(readFile(path), { code: "ENOENT" });
+});

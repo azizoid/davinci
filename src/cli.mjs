@@ -30,6 +30,7 @@ async function main() {
     return;
   }
   console.log(`[${result.job_id}] delivery status: ${result.status.replaceAll("_", " ")}`);
+  if (result.draft_path) console.log(`[${result.job_id}] Private review draft: ${result.draft_path}`);
   if (result.drt_path) console.log(`[${result.job_id}] Resolve DRT: ${result.drt_path}`);
   if (result.fcpxml_path) console.log(`[${result.job_id}] Resolve timeline handoff: ${result.fcpxml_path}`);
   if (result.final_cut_pro_path) {

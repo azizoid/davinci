@@ -259,7 +259,9 @@ test("writes and verifies opted-in captions when the first assembly compiles", v
   const report = JSON.parse(await readFile(join(workspace.jobPath, "validation", "qc-report.json"), "utf8"));
   assert.equal(report.status, "passed");
   assert.deepEqual(report.checks.find(({ name }) => name === "captions"), { name: "captions", status: "passed", words: 4, cues: 2 });
-  assert.equal(await readFile(join(workspace.outputPath, "captions.srt"), "utf8"), validSrt);
+  // The new assembly retains two frames after "!" before the omission.
+  const paddedSrt = validSrt.replace("00:00:01,068 --> 00:00:01,201", "00:00:01,134 --> 00:00:01,268");
+  assert.equal(await readFile(join(workspace.outputPath, "captions.srt"), "utf8"), paddedSrt);
   const output = JSON.parse(await readFile(join(workspace.outputPath, "delivery.json"), "utf8"));
   assert.ok(output.outputs.includes("captions.srt"));
 });

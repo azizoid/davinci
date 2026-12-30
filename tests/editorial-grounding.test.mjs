@@ -84,9 +84,20 @@ test("rebuilds authoritative phrase evidence before resuming an unfinished job",
   assert.equal(await readFile(normalizedPath, "utf8"), cachedTranscript);
 });
 
-test("keeps a word intersected by both keep boundaries", () => {
+test("keeps a word intersected by both keep boundaries with two frames of room on each side", () => {
   const plan = editor.validateRanges(editorial([range(1500, 1900, [second])]), 3000, phrases);
   const compiled = buildEditPlan(transcript, observations, probe, { jobId: "test-job" }, plan);
   assert.deepEqual(compiled.keptWords, [transcript.words[1]]);
-  assert.deepEqual(compiled.editPlan.segments.map((s) => [s.source_start_frame, s.source_end_frame]), [[25, 50]]);
+  assert.deepEqual(compiled.editPlan.segments.map((s) => [s.source_start_frame, s.source_end_frame]), [[23, 52]]);
+});
+
+test("planners can protect a grounded beat without requesting meaning review", () => {
+  const selection = {
+    ...editorial([range(0, 3000, [first, second])]), summary: "Pause", warnings: [],
+    protected_ranges: [range(400, 1000, [first, second])],
+  };
+  const finalize = () => editor.finalizeEditorialPlan(selection, { provider: "codex" }, 3000, phrases);
+  assert.deepEqual(finalize().protected_ranges, selection.protected_ranges);
+  selection.protected_ranges[0].phrase_ids = [first];
+  assert.throws(finalize, /protected_ranges.*phrase-000002/);
 });

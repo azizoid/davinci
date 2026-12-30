@@ -54,6 +54,7 @@ function editorialSchema(provider) {
     keep_ranges: ranges,
     remove_ranges: ranges,
     review_ranges: ranges,
+    protected_ranges: ranges,
     chapters: { type: "array", items: objectSchema({ start_ms: start, title: { type: "string" } }) },
     summary: nonempty,
     warnings: strings,
@@ -127,7 +128,8 @@ export async function requestEditorialPlan({ provider, model }, system, prompt) 
 
 export function validateEditorialSelection(plan) {
   const ranges = {};
-  for (const key of ["keep_ranges", "remove_ranges", "review_ranges"]) {
+  for (const key of ["keep_ranges", "remove_ranges", "review_ranges", "protected_ranges"]) {
+    if (key === "protected_ranges" && plan?.[key] === undefined) continue;
     if (!Array.isArray(plan?.[key])) throw new Error(`Missing or invalid ${key} in editorial plan.`);
     ranges[key] = plan[key].map((range) => {
       if (typeof range?.reason !== "string" || !range.reason.trim()

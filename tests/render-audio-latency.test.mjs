@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { probeAudioAlignment, probeMedia } from "../src/lib/probe.mjs";
-import { renderFinalMedia } from "../src/lib/render.mjs";
+import { clipFades, renderFinalMedia } from "../src/lib/render.mjs";
 import { run } from "../src/lib/runtime.mjs";
 
 const toolsAvailable = ["ffmpeg", "ffprobe"].every((tool) => spawnSync(tool, ["-version"]).status === 0);
@@ -64,3 +64,9 @@ for (const rate of [16000, 44100, 48000, 96000]) {
     assert.ok(Math.abs(cut.length / 48000 - 124 / 120) < 0.025, "cleanup must not extend or shorten the kept timeline");
   });
 }
+
+test("preview fades fit a single high-rate frame without overlap", () => {
+  assert.equal(clipFades(48000), "afade=t=in:ss=0:ns=576,afade=t=out:ss=47424:ns=576");
+  assert.equal(clipFades(801), "afade=t=in:ss=0:ns=400,afade=t=out:ss=401:ns=400");
+  assert.equal(clipFades(1), "anull");
+});

@@ -141,7 +141,10 @@ export function verifySavedPauseProtection(plan, { transcript, observations, pro
     const { start_frame: first, end_frame: last } = sourceRangeToFrames(pause, probe);
     if (firstMissingSourceFrame(plan.segments, first, last) === null) continue;
     // A cut in this pause can still be valid if the saved editorial choices authorize it.
-    expectedSegments ??= buildEditPlan(transcript, observations, probe, { jobId: plan.plan_id, pacing }, editorial).editPlan.segments;
+    // Replay the saved handle policy. Earlier plans kept no extra frames.
+    expectedSegments ??= buildEditPlan(transcript, observations, probe, {
+      jobId: plan.plan_id, pacing, handleFrames: plan.speech_handle_frames ?? 0,
+    }, editorial).editPlan.segments;
     for (const expected of expectedSegments) {
       const start = Math.max(first, expected.source_start_frame);
       const end = Math.min(last, expected.source_end_frame);

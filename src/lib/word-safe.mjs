@@ -54,7 +54,7 @@ export function subtractFrameIntervals(interval, blockers) {
   return pieces;
 }
 
-export function wordSafeRemovalFrames(proposals, reviewFrames, transcript, video, frameLimit) {
+export function wordSafeRemovalFrames(proposals, reviewFrames, transcript, video, frameLimit, handleFrames = 2) {
   const words = transcript.words.map((word) => ({ word, ...wordFrames(word, video), removable: false }));
   const candidates = proposals.map((proposal) => {
     let { start_frame, end_frame } = proposal;
@@ -87,7 +87,17 @@ export function wordSafeRemovalFrames(proposals, reviewFrames, transcript, video
     }
   }
   const blockers = mergeFrameIntervals([...reviews, ...groups.filter(({ keep }) => keep)]);
-  return { candidates, allowed: candidates.map((interval) => subtractFrameIntervals(interval, blockers)) };
+  // Reserve up to two spare picture frames around retained speech on broad
+  // omissions. Stop at the next word, even if it is marked for removal.
+  const handles = groups.flatMap((group, i) => group.keep ? [{
+    start_frame: Math.max(groups[i - 1]?.end_frame ?? 0, group.start_frame - handleFrames),
+    end_frame: Math.min(groups[i + 1]?.start_frame ?? frameLimit, group.end_frame + handleFrames),
+  }] : []);
+  const paddedBlockers = mergeFrameIntervals([...reviews, ...handles]);
+  const unpadded = candidates.map((interval) => subtractFrameIntervals(interval, blockers));
+  const safe = candidates.map((interval, i) => proposals[i].reason_code === "editorial_not_selected"
+    ? subtractFrameIntervals(interval, paddedBlockers) : unpadded[i]);
+  return { candidates, allowed: safe, unpadded };
 }
 
 function contiguousSegments(segments) {

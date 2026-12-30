@@ -29,7 +29,22 @@ This comparison uses the original [video-use skill at `43cfc56`](https://github.
 | Mandatory strategy confirmation for every edit | Skip | Routine edits use DaVinci's default profile and documented escalation conditions. [Autonomy policy](../../specs/autonomous-workflow.md#default-decision-policy). |
 | Upstream Python helpers, renderer, EDL, and session layout | Skip | Keep the Node/Docker pipeline, saved frame-based edit plan, FCPXML handoff, preview renderer, and optional native bridge. Store review evidence in the existing private job artifacts. [Runtime boundary](../../specs/runtime-deployment.md), [artifact layout](../../specs/project-artifact-structure.md). |
 
-Meaning-changing uncertainty calls for a private review draft and blocks delivery of a publishable master under ID-018. The current publish path can advance after technical checks while those review ranges remain. Carry the policy forward into the review and repair plans. [Publish path](../../src/lib/pipeline.mjs), [ID-018](../../specs/implementation-decisions.md#id-018-ambiguous-meaning-blocks-the-master).
+## Phase 3 — Resolve editing rules
+
+All paths use half-open source frame intervals and contiguous output offsets. These checks cover files, requests and synthetic previews. Live Resolve import and playback require a host session.
+
+- Round retained words outward using their exact times. Omit only complete frames or a fully authorized word. Keep overlapping word groups together. A skipped speech collision gets `review_recommended` in the private decision list. This technical flag leaves routine edits autonomous.
+- At keep-list omissions, retain up to two spare frames beside speech, bounded by neighboring words and the physical source. Explicit cleanup ranges stay precise. Natural pacing retains its recording-based margins. Tight pacing uses measured quiet windows and punctuation. Both preserve tagged reactions and known changes of speaker during pause shortening. Missing speaker IDs leave cadence in control.
+- Use `protected_ranges` for intentional beats and `review_ranges` for meaning uncertainty. Both protect source frames on compilation and resume. Older plans without protected ranges still load. Under [ID-018](../../specs/implementation-decisions.md#id-018-ambiguous-meaning-blocks-the-master), any outstanding meaning review creates a labeled private XML draft and blocks live delivery, including an interrupted publish. Technical QC can pass while publication remains blocked.
+- Optional SRT cues follow kept words on the output clock, including across joins at fractional rates. Validate cue order, text, non-overlap, duration and timing within one frame. No path composites subtitles, so overlay stacking stays with the importing editor or player.
+
+| Path | Dialogue fades | Captions and titles |
+| --- | --- | --- |
+| Resolve FCPXML and Final Cut bundle | No explicit fade automation | SRT sidecar and chapter markers |
+| Resolve bridge and native timeline | No requested clip fades | SRT sidecar, no subtitle track request |
+| FFmpeg preview | Up to 576 samples per edge at 48 kHz, capped at half the clip | SRT sidecar and rendered chapter cards |
+
+Regression coverage lives in the plan, pause protection, pacing, delivery checks and render audio latency suites. The 30 ms upstream fade is a reference. Native fade automation and rendered playback analysis remain outside this phase.
 
 ## Phases
 

@@ -190,7 +190,7 @@ docker compose run --rm editor resume --project <video-slug> --job <job-id>
 
 **Continuing a Codex job.** Both `edit` and `replan` stop at `awaiting_codex` after saving verified analysis. The command exits and prints paths on your computer and the exact resume command. The project instructions in [AGENTS.md](AGENTS.md) tell Codex to finish the job in the same session. A standalone Terminal command cannot start that session. If interrupted, give Codex the printed instructions or run the same resume command to see the paths again.
 
-The request in `analysis/codex-request.md` includes the editorial rules, job ID, phrase IDs and word timing. Codex writes `plan/codex-response.json` with the matching `job_id`, `keep_ranges`, `remove_ranges`, `review_ranges`, `chapters`, `summary` and `warnings`. Resume checks the saved media and transcript and validates the selection with the same checks as API plans. If a response is rejected, correct that file and resume the same job. After acceptance, the editor saves `plan/editorial-plan.json` and subsequent resumes use that plan. Use `replan` for further changes.
+The request in `analysis/codex-request.md` includes the editorial rules, job ID, phrase IDs and word timing. Codex writes `plan/codex-response.json` with the matching `job_id`, `keep_ranges`, `remove_ranges`, `protected_ranges`, `review_ranges`, `chapters`, `summary` and `warnings`. Resume checks the saved media and transcript and validates the selection with the same checks as API plans. If a response is rejected, correct that file and resume the same job. After acceptance, the editor saves `plan/editorial-plan.json` and subsequent resumes use that plan. Use `replan` for further changes.
 
 Subtitles are optional. If a requested SRT fails validation, the editor delivers the timeline and records a warning in `delivery.json`. Word boundaries are checked on every edit. New revisions inherit the caption setting, and `replan --captions` enables it for a revision.
 
@@ -226,7 +226,9 @@ Bridge mode creates and saves an editable Resolve project and timeline, then app
 
 FCPXML, the FFmpeg preview, and bridge mode read the saved cuts and punch-ins from `plan/edit-plan.json`. Chapter titles are written to `chapters.json`. FCPXML includes chapter markers, and previews include chapter cards. Bridge mode records whether Resolve applied the requested punch-ins and Voice Isolation.
 
-The planner reviews word timestamps and neighboring gaps. Clear cleanup is applied, while ambiguous passages remain in the editable timeline and are recorded as review decisions rather than causing the run to fail. Word-labeled waveform images are saved under each job's `analysis/audio-cut-reviews/` folder. Filler words and repetitions are not removed by an unconditional post-processing rule.
+The planner uses `protected_ranges` for deliberate pauses and reactions. When uncertainty could change meaning, `review_ranges` keep those passages and stop a live job at **review_required**. The private XML timeline and `review.json` are in `projects/<video-slug>/.work/<job-id>/review-draft/`. Resolve automation, rendering and publication wait for a new editorial decision. After resolving the ambiguity, use `replan` with a fresh selection. Reusing the same editorial plan preserves its review requirement.
+
+[Editing rules and delivery checks](docs/integrations/video-use-integration.md#phase-3--resolve-editing-rules) describe how the compiler handles cuts, fades and captions. Word-labeled waveform images are saved under each job's `analysis/audio-cut-reviews/` folder. Filler words and repetitions are not removed by an unconditional post-processing rule.
 
 ### Outputs
 

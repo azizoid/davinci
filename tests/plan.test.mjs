@@ -272,6 +272,7 @@ test("preserves an authorized removal when it shares a frame with retained speec
     { id: "after", text: "after.", start_s: 1.5, end_s: 3.003 },
   ];
   const plan = compileExplicitRemoval(words, 1013, 1080);
+  assert.equal(plan.decisionList.skipped_removals[0].review_recommended, true);
   assert.deepEqual(plan.keptWords, words);
   assert.deepEqual(plan.removedIntervals, []);
 });
@@ -345,4 +346,27 @@ test("serializes integer milliseconds without rounding the fractional-frame audi
   assert.deepEqual(plan.editPlan.segments.map((segment) => [
     segment.source_start_ms, segment.source_end_ms, segment.audio_start_sample, segment.audio_end_sample,
   ]), [[0, 1034, 0, 49650], [1068, 3003, 51251, 144144]]);
+});
+
+test("keep-list omissions leave spare frames at both edges without restoring discarded words", () => {
+  const transcript = { words: [
+    { id: "first", text: "First", start_s: 0, end_s: 1 },
+    { id: "drop", text: "oops", start_s: 1.04, end_s: 1.5 },
+    { id: "last", text: "last.", start_s: 2.01, end_s: 3.003 },
+  ] };
+  const result = buildEditPlan(transcript, buildObservations(transcript, fractionalProbe), fractionalProbe,
+    { jobId: "handles" }, { keep_ranges: [{ start_ms: 0, end_ms: 1000 }, { start_ms: 2010, end_ms: 3003 }] });
+  assert.deepEqual(result.editPlan.segments.map((s) => [s.source_start_frame, s.source_end_frame]), [[0, 31], [58, 90]]);
+  assert.ok(result.decisionList.decisions.some((d) => d.adjustment_reasons?.includes("speech_handle")));
+  assert.deepEqual(result.keptWords.map((word) => word.id), ["first", "last"]);
+});
+
+test("automatic speech cleanup preserves a reaction sharing a filler frame", () => {
+  const transcript = {
+    words: [{ id: "filler", text: "uh", start_s: 1, end_s: 1.21 }],
+    timing_markers: [{ type: "audio_event", text: "(laugh)", start_s: 1.22, end_s: 1.5 }],
+  };
+  const result = buildEditPlan(transcript, buildObservations(transcript, fractionalProbe), fractionalProbe, { jobId: "reaction" });
+  assert.deepEqual(result.removedIntervals, []);
+  assert.deepEqual(result.keptWords, transcript.words);
 });

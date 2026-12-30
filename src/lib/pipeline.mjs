@@ -347,12 +347,16 @@ export async function runReplan(root, options) {
   });
 }
 
+function protectedPassages(editPlan, editorial) {
+  return [editPlan, editorial].flatMap((plan) => [...(plan.review_ranges || []), ...(plan.protected_ranges || [])]);
+}
+
 async function checkSavedReviewCoverage(workspace, editorialPlan) {
   const editPlanPath = join(workspace.planPath, "edit-plan.json");
   if (!(await fileExists(editPlanPath))) return;
   const editPlan = await readJson(editPlanPath);
   const probe = await readJson(join(workspace.analysisPath, "media-probe.json"));
-  const reviewRanges = [...(editPlan.review_ranges || []), ...(editorialPlan.review_ranges || [])];
+  const reviewRanges = protectedPassages(editPlan, editorialPlan);
   try {
     verifyReviewCoverage(editPlan, reviewRanges, probe);
   } catch (error) {
@@ -416,11 +420,13 @@ export async function runResume(root, options) {
     if (job.delivery) {
       const editPlan = upgradeEditPlan(await readJson(join(workspace.planPath, "edit-plan.json")));
       if (editPlan.plan_id !== job.job_id) throw new Error("Saved edit plan belongs to a different job.");
+      // Rebuild only the private draft if an older job stopped just before publication.
+      if (needsReview(job, editPlan, editorial)) return deliver(root, workspace, job, analysis, editorial, options.resolve);
       const reportPath = join(workspace.jobPath, "validation", "qc-report.json");
       const previous = (await fileExists(reportPath)) ? await readJson(reportPath) : null;
       const checks = trackDeliveryChecks(reportPath, job.job_id, previous);
       const timing = await checks.check("edit_plan", () => verifyEditPlan(editPlan, probe, sourceTiming, transcript));
-      await checks.check("review_coverage", () => verifyReviewCoverage(editPlan, [...(editPlan.review_ranges || []), ...(editorial.review_ranges || [])], probe));
+      await checks.check("review_coverage", () => verifyReviewCoverage(editPlan, protectedPassages(editPlan, editorial), probe));
       await checks.check("pause_protection", () => verifySavedPauseProtection(editPlan, analysis, editorial, job.settings.pacing));
       const captions = await checkCaptionExport(workspace, job, checks, transcript, editPlan, probe, false);
       const { outputPath } = workspace;
@@ -508,9 +514,13 @@ async function saveEditorialPlan(workspace, job, editorialPlan) {
   await checkpoint(workspace, job, "editorial_planned");
 }
 
+function needsReview(job, editPlan, editorial) {
+  return !job.settings.dry_run && [editPlan, editorial].some((plan) => plan.review_ranges?.length);
+}
+
 async function deliver(root, workspace, job, analysis, editorialPlan, bridgeOverride) {
   const { transcript, observations, probe, sourceTiming, alignment } = analysis;
-  const { outputPath, planPath, analysisPath, resolvePath } = workspace;
+  const { planPath, analysisPath, resolvePath } = workspace;
   const settings = job.settings;
   const bridgeUrl = bridgeOverride || settings.resolve_bridge_origin || process.env.RESOLVE_BRIDGE_URL;
   const target = validateTarget(settings.export_target);
@@ -534,7 +544,7 @@ async function deliver(root, workspace, job, analysis, editorialPlan, bridgeOver
     await writeJson(join(planPath, "edit-decision-list.json"), compiled.decisionList);
   }
   const timing = await checks.check("edit_plan", () => verifyEditPlan(editPlan, probe, sourceTiming, transcript));
-  const reviewRanges = [...(editPlan.review_ranges || []), ...(editorialPlan.review_ranges || [])];
+  const reviewRanges = protectedPassages(editPlan, editorialPlan);
   await checks.check("review_coverage", () => verifyReviewCoverage(editPlan, reviewRanges, probe));
   if (hasSavedAssembly) {
     await checks.check("pause_protection", () => verifySavedPauseProtection(editPlan, analysis, editorialPlan, settings.pacing));
@@ -549,15 +559,33 @@ async function deliver(root, workspace, job, analysis, editorialPlan, bridgeOver
     await writeAudioCutReviews(audioPath, [...(editorialPlan.remove_ranges || []), ...(editorialPlan.review_ranges || [])], transcript.words, reviewPath, writeJson, transcript.timing_markers);
   }
 
+  const review = needsReview(job, editPlan, editorialPlan);
+  const outputPath = review ? join(workspace.jobPath, "review-draft") : workspace.outputPath;
   await writeJson(join(outputPath, "chapters.json"), { schema_version: "1.0", chapters: editPlan.chapters });
-  const captions = await checkCaptionExport(workspace, job, checks, transcript, editPlan, probe, true);
+  const captions = await checkCaptionExport({ outputPath }, job, checks, transcript, editPlan, probe, true);
   const { resolveXml, bundleXml } = timelineFiles(outputPath, target);
-  const xml = createFcpXml(editPlan, probe, { hostSourcePath, projectName: identifiers.projectName });
+  const xml = createFcpXml(editPlan, probe, { hostSourcePath, projectName: review ? `REVIEW DRAFT - ${job.job_id}` : identifiers.projectName });
   if (resolveXml) await writeText(resolveXml, xml);
   if (bundleXml) await writeText(bundleXml, xml);
   await checkpoint(workspace, job, "planned");
   await checks.check("fcpxml_handoff", () => verifyFcpXml(resolveXml, editPlan, hostSourcePath, timing.frames, bundleXml, probe));
   console.log(`[${job.job_id}] planned ${editPlan.segments.length} kept segments`);
+
+  if (review) {
+    await checks.finish();
+    const draft = {
+      job_id: job.job_id, status: "review_required",
+      draft_path: join(hostRoot, "projects", workspace.projectSlug, ".work", job.job_id, "review-draft"),
+      warnings: ["Meaning is uncertain. Review the saved source ranges and replan before publication."],
+    };
+    if (captions?.warning) draft.warnings.push(`Caption export skipped: ${captions.warning}`);
+    const ranges = [editPlan, editorialPlan].flatMap((plan) => plan.review_ranges || []);
+    const unique = new Map(ranges.map((range) => [`${range.start_ms}:${range.end_ms}:${range.reason}`, range]));
+    await writeJson(join(outputPath, "review.json"), { ...draft, review_ranges: [...unique.values()] });
+    delete job.delivery;
+    await checkpoint(workspace, job, draft.status);
+    return draft;
+  }
 
   const delivery = {
     job_id: job.job_id,
