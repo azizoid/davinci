@@ -274,7 +274,7 @@ export function sourceRangeToFrames(range, probe, { inward = false } = {}) {
   };
 }
 
-function resolveRemovalProposals(proposals, reviewFrames, transcript, probe, frameLimit, handleFrames) {
+function resolveRemovalProposals(proposals, reviewFrames, transcript, probe, frameLimit, handleFrames, events) {
   const decisions = [];
   const skipped = [];
   let removals = [];
@@ -283,14 +283,14 @@ function resolveRemovalProposals(proposals, reviewFrames, transcript, probe, fra
   const inwardProposals = proposals.map((proposal) => ({
     ...proposal, ...sourceRangeToFrames(proposal, probe, { inward: true }),
   }));
-  const { candidates, allowed, unpadded } = wordSafeRemovalFrames(inwardProposals, reviews, transcript, probe.video, frameLimit, handleFrames);
+  const { candidates, allowed, unpadded } = wordSafeRemovalFrames(inwardProposals, reviews, transcript, probe.video, frameLimit, handleFrames, events);
   const duration = (ranges) => ranges.reduce((total, part) => total + Math.max(0, part.end_frame - part.start_frame), 0);
   for (const [proposalIndex, { removable_word_ids, ...proposal }] of proposals.entries()) {
     const original = candidates[proposalIndex];
     const afterReview = subtractFrameIntervals(original, reviews);
     const afterWords = allowed[proposalIndex];
     const effective = afterWords.flatMap((part) => subtractFrameIntervals(part, removals));
-    const adjustmentReasons = [];
+    const adjustmentReasons = original.event_protected ? ["audio_event"] : [];
     if (duration(afterReview) < duration([original])) adjustmentReasons.push("review_protection");
     if (duration(unpadded[proposalIndex]) < duration(afterReview)) adjustmentReasons.push("word_boundary");
     if (duration(afterWords) < duration(unpadded[proposalIndex])) adjustmentReasons.push("speech_handle");
@@ -370,16 +370,11 @@ export function buildEditPlan(transcript, observations, probe, identifiers, edit
   const tight = identifiers.pacing === "tight";
   const events = observations.observations.filter((item) => item.types.includes("audio_event"));
   const heuristic = buildRemovalDecisions(observations, { allowSpeechCleanup: !editorialPlan })
-    .filter((decision) => !tight || decision.reason_code !== "excessive_dead_air")
-    .filter((decision) => {
-      // A tagged reaction can share a frame with a filler or repetition.
-      const frames = sourceRangeToFrames(decision, probe);
-      return !events.some((event) => event.start_frame < frames.end_frame && event.end_frame > frames.start_frame);
-    });
+    .filter((decision) => !tight || decision.reason_code !== "excessive_dead_air");
   const proposals = [...omittedDecisions, ...explicitDecisions, ...heuristic];
   const handleFrames = identifiers.handleFrames ?? 2;
   if (![0, 2].includes(handleFrames)) throw new Error("Unsupported speech handle length in the saved plan.");
-  const { decisions, skipped, removals } = resolveRemovalProposals(proposals, reviewFrames, transcript, probe, frameLimit, handleFrames);
+  const { decisions, skipped, removals } = resolveRemovalProposals(proposals, reviewFrames, transcript, probe, frameLimit, handleFrames, events);
   const sourceRanges = subtractFrameIntervals({ start_frame: 0, end_frame: frameLimit }, removals);
 
   const { parts, cuts } = tight

@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { copyFile, mkdir, readFile, rmdir, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, readFile, rename, rmdir, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
@@ -518,6 +518,23 @@ function needsReview(job, editPlan, editorial) {
   return !job.settings.dry_run && [editPlan, editorial].some((plan) => plan.review_ranges?.length);
 }
 
+async function withdrawDelivery(workspace, job) {
+  // A legacy job may have stopped between writing the public inventory,
+  // updating the project pointer and recording the delivered checkpoint.
+  const archive = join(workspace.jobPath, "withdrawn-output");
+  if (await fileExists(workspace.outputPath)) {
+    await rename(workspace.outputPath, archive);
+  }
+  delete job.delivery;
+  const inventory = join(archive, "delivery.json");
+  if (await fileExists(inventory)) await rename(inventory, join(archive, "previous-delivery.json"));
+
+  const project = join(workspace.projectPath, "project.json");
+  if (await fileExists(project) && (await readJson(project)).latest_job_id === workspace.jobId) {
+    await rename(project, join(workspace.jobPath, "previous-project.json"));
+  }
+}
+
 async function deliver(root, workspace, job, analysis, editorialPlan, bridgeOverride) {
   const { transcript, observations, probe, sourceTiming, alignment } = analysis;
   const { planPath, analysisPath, resolvePath } = workspace;
@@ -543,6 +560,8 @@ async function deliver(root, workspace, job, analysis, editorialPlan, bridgeOver
     editPlan = compiled.editPlan;
     await writeJson(join(planPath, "edit-decision-list.json"), compiled.decisionList);
   }
+  const review = needsReview(job, editPlan, editorialPlan);
+  if (review) await withdrawDelivery(workspace, job);
   const timing = await checks.check("edit_plan", () => verifyEditPlan(editPlan, probe, sourceTiming, transcript));
   const reviewRanges = protectedPassages(editPlan, editorialPlan);
   await checks.check("review_coverage", () => verifyReviewCoverage(editPlan, reviewRanges, probe));
@@ -559,7 +578,6 @@ async function deliver(root, workspace, job, analysis, editorialPlan, bridgeOver
     await writeAudioCutReviews(audioPath, [...(editorialPlan.remove_ranges || []), ...(editorialPlan.review_ranges || [])], transcript.words, reviewPath, writeJson, transcript.timing_markers);
   }
 
-  const review = needsReview(job, editPlan, editorialPlan);
   const outputPath = review ? join(workspace.jobPath, "review-draft") : workspace.outputPath;
   await writeJson(join(outputPath, "chapters.json"), { schema_version: "1.0", chapters: editPlan.chapters });
   const captions = await checkCaptionExport({ outputPath }, job, checks, transcript, editPlan, probe, true);
@@ -582,7 +600,6 @@ async function deliver(root, workspace, job, analysis, editorialPlan, bridgeOver
     const ranges = [editPlan, editorialPlan].flatMap((plan) => plan.review_ranges || []);
     const unique = new Map(ranges.map((range) => [`${range.start_ms}:${range.end_ms}:${range.reason}`, range]));
     await writeJson(join(outputPath, "review.json"), { ...draft, review_ranges: [...unique.values()] });
-    delete job.delivery;
     await checkpoint(workspace, job, draft.status);
     return draft;
   }

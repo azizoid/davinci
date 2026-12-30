@@ -373,9 +373,28 @@ test("ambiguous edits stay private even when resuming an interrupted publish", v
   assert.equal(draft.status, "review_required");
   assert.equal(draft.draft_path, join(workspace.jobPath, "review-draft"));
   assert.match(await readFile(join(draft.draft_path, "resolve/timeline.fcpxml"), "utf8"), /REVIEW DRAFT/);
-  await writeJson(workspace.manifestPath, { ...job, state: "ready_to_publish", delivery: { job_id: job.job_id, status: "handoff_ready" } });
+  // Legacy jobs wrote the public inventory and media before ready_to_publish.
+  const delivery = { job_id: job.job_id, status: "preview_verified", outputs: ["final.mp4"] };
+  await writeJson(join(workspace.outputPath, "delivery.json"), delivery);
+  await writeFile(join(workspace.outputPath, "final.mp4"), "prior render");
+  await writeJson(join(workspace.projectPath, "project.json"), { latest_job_id: job.job_id, latest_edit_path: workspace.editPath });
+  await writeJson(workspace.manifestPath, { ...job, state: "ready_to_publish", delivery });
   assert.deepEqual(await resume(), draft);
-  assert.equal(JSON.parse(await readFile(workspace.manifestPath)).state, "review_required");
-  for (const path of [join(workspace.projectPath, "project.json"), join(workspace.outputPath, "delivery.json"),
-    join(workspace.outputPath, "final.mp4")]) await assert.rejects(readFile(path), { code: "ENOENT" });
+  const saved = JSON.parse(await readFile(workspace.manifestPath));
+  assert.equal(saved.state, "review_required");
+  assert.equal(saved.delivery, undefined);
+  const archive = join(workspace.jobPath, "withdrawn-output");
+  assert.equal(await readFile(join(archive, "final.mp4"), "utf8"), "prior render");
+  assert.deepEqual(JSON.parse(await readFile(join(archive, "previous-delivery.json"))), delivery);
+  await assert.rejects(readFile(join(archive, "delivery.json")), { code: "ENOENT" });
+  await assert.rejects(readFile(join(workspace.projectPath, "project.json")), { code: "ENOENT" });
+  await assert.rejects(readFile(join(workspace.outputPath, "delivery.json")), { code: "ENOENT" });
+  await assert.rejects(readFile(join(workspace.outputPath, "final.mp4")), { code: "ENOENT" });
+
+  // A retry must leave another job's publication and the archived files intact.
+  const published = { latest_job_id: "another-job", latest_edit_path: "edits/another-job" };
+  await writeJson(join(workspace.projectPath, "project.json"), published);
+  assert.deepEqual(await resume(), draft);
+  assert.deepEqual(JSON.parse(await readFile(join(workspace.projectPath, "project.json"))), published);
+  assert.equal(await readFile(join(archive, "final.mp4"), "utf8"), "prior render");
 });

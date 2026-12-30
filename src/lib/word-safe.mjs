@@ -54,22 +54,30 @@ export function subtractFrameIntervals(interval, blockers) {
   return pieces;
 }
 
-export function wordSafeRemovalFrames(proposals, reviewFrames, transcript, video, frameLimit, handleFrames = 2) {
+export function wordSafeRemovalFrames(proposals, reviewFrames, transcript, video, frameLimit, handleFrames = 2, events = []) {
   const words = transcript.words.map((word) => ({ word, ...wordFrames(word, video), removable: false }));
   const candidates = proposals.map((proposal) => {
     let { start_frame, end_frame } = proposal;
-    if (proposal.reason_code === "excessive_dead_air") return { start_frame, end_frame };
-    for (const timing of words) {
+    const pause = proposal.reason_code === "excessive_dead_air";
+    const authorized = [];
+    for (const timing of pause ? [] : words) {
       const { id } = timing.word;
       if (proposal.removable_word_ids && !proposal.removable_word_ids.includes(id)) continue;
       const { start_ms: startMs, end_ms: endMs } = wordMilliseconds(timing.word);
       // Authorization uses the token timestamps shown to the editor; frame protection uses exact source timing.
       if (proposal.start_ms > startMs || proposal.end_ms < endMs) continue;
-      timing.removable = true;
+      authorized.push(timing);
       start_frame = Math.min(start_frame, timing.start_frame);
       end_frame = Math.max(end_frame, timing.end_frame);
     }
-    return { start_frame: Math.max(0, start_frame), end_frame: Math.min(frameLimit, end_frame) };
+    const candidate = { start_frame: Math.max(0, start_frame), end_frame: Math.min(frameLimit, end_frame) };
+    // Filler and repetition proposals can grow by a frame beyond their
+    // rounded token times. Test before granting permission to remove words.
+    if ((pause || proposal.removable_word_ids) && events.some((event) => overlaps(candidate, event))) {
+      return { start_frame: candidate.start_frame, end_frame: candidate.start_frame, event_protected: true };
+    }
+    for (const timing of authorized) timing.removable = true;
+    return candidate;
   });
   const reviews = mergeFrameIntervals(reviewFrames);
   const allowed = mergeFrameIntervals(candidates.flatMap((interval) => subtractFrameIntervals(interval, reviews)));

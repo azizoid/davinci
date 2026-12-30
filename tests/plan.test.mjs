@@ -370,3 +370,20 @@ test("automatic speech cleanup preserves a reaction sharing a filler frame", () 
   assert.deepEqual(result.removedIntervals, []);
   assert.deepEqual(result.keptWords, transcript.words);
 });
+
+test("automatic removals check reaction frames after expanding rounded word times", () => {
+  const media = { ...probe, video: { fps: 25, fps_expression: "25", frames: 200 } };
+  for (const [start_s, end_s, eventStart, eventEnd] of [
+    [1, 1.2004, 1.21, 1.23],
+    [0.9996, 1.2, 0.97, 0.99],
+  ]) {
+    const transcript = {
+      words: [{ id: "filler", text: "uh", start_s, end_s }],
+      timing_markers: [{ type: "audio_event", text: "(laugh)", start_s: eventStart, end_s: eventEnd }],
+    };
+    const result = buildEditPlan(transcript, buildObservations(transcript, media), media, { jobId: "rounded" });
+    assert.deepEqual(result.removedIntervals, []);
+    assert.deepEqual(result.keptWords, transcript.words);
+    assert.deepEqual(result.decisionList.skipped_removals[0].adjustment_reasons, ["audio_event"]);
+  }
+});
