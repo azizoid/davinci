@@ -239,6 +239,7 @@ projects/your-video/
 |-- raw/your-video.mov
 |-- media/<job-id>/edit.mov           # editing copy for variable-rate or multitrack recordings
 |-- project.json                      # latest published edit
+|-- .publication.lock                 # shared by jobs updating project.json
 |-- edits/<job-id>/
 |   |-- final.mp4                     # when rendering is requested
 |   |-- captions.srt                  # when --captions is requested and export succeeds
@@ -274,7 +275,7 @@ docker compose run --rm editor edit --source /workspace/Videos/your-video.mov --
 
 The dry run keeps the entire video by default. Add `--mock-transcript /workspace/tests/fixtures/mock-transcript.json` to exercise word timing. The editor saves test timelines and analysis locally. It skips hosted requests, the Resolve bridge, rendering and publication as the latest edit. Run a fresh `edit` for hosted processing. Only `edit` accepts `--dry-run`.
 
-To run the test suite, use `docker compose run --rm --entrypoint npm editor test`. For local development outside Docker, run `npm ci` with Node.js 22 or newer and install FFmpeg, FFprobe and Python 3 for media and DRT checks.
+To run the test suite, use `docker compose run --rm --entrypoint npm editor test`. For local development outside Docker, run `npm ci` with Node.js 22 or newer and install FFmpeg, FFprobe and Python 3 with Unix `fcntl` support for media checks, DRT verification and project locking.
 
 ### Troubleshooting
 

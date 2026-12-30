@@ -17,7 +17,7 @@ import { discoverMusicTrack, renderFinalMedia } from "./render.mjs";
 import { createResolveRequest, executeResolve, resolveBridgeEndpoint } from "./resolve-client.mjs";
 import { ensureDir, fileExists, listFiles, redactProviderSecrets, sha256, slugify, writeJson, writeText } from "./runtime.mjs";
 import { normalizeTranscript, transcribeAudio } from "./transcribe.mjs";
-import { jobIdentifiers, jobWorkspace, publishJob, readJob, storeSource, verifyJobEditMedia, verifyJobSource } from "./workspace.mjs";
+import { jobIdentifiers, jobWorkspace, publishJob, readJob, storeSource, verifyJobEditMedia, verifyJobSource, withdrawPublication } from "./workspace.mjs";
 
 const VIDEO_EXTENSIONS = new Set([".mp4", ".mov", ".m4v", ".mkv", ".avi"]);
 const RESOLVE_TIMELINE = "resolve/timeline.fcpxml";
@@ -529,10 +529,7 @@ async function withdrawDelivery(workspace, job) {
   const inventory = join(archive, "delivery.json");
   if (await fileExists(inventory)) await rename(inventory, join(archive, "previous-delivery.json"));
 
-  const project = join(workspace.projectPath, "project.json");
-  if (await fileExists(project) && (await readJson(project)).latest_job_id === workspace.jobId) {
-    await rename(project, join(workspace.jobPath, "previous-project.json"));
-  }
+  await withdrawPublication(workspace);
 }
 
 async function deliver(root, workspace, job, analysis, editorialPlan, bridgeOverride) {

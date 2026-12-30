@@ -1,8 +1,10 @@
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { copyFile, link, lstat, readFile, readdir, rm } from "node:fs/promises";
+import { once } from "node:events";
+import { copyFile, link, lstat, open, readFile, readdir, rename, rm } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
 
-import { ensureDir, isoTimestamp, sha256, writeJson } from "./runtime.mjs";
+import { ensureDir, fileExists, isoTimestamp, sha256, writeJson } from "./runtime.mjs";
 
 export function jobWorkspace(root, projectSlug, jobId = `${projectSlug}-${isoTimestamp()}-${randomUUID()}`) {
   if (!/^[\p{Letter}\p{Number}_-]+$/u.test(jobId)) throw new Error("Invalid job ID.");
@@ -99,8 +101,26 @@ export function jobIdentifiers(workspace, editMedia) {
   };
 }
 
+// project.json is replaced on every publication. Lock a stable sibling instead.
+// The editor's Python runtime acquires flock on a duplicate of our open file
+// descriptor. The lock survives the helper's exit until Node closes its copy.
+async function withPublicationLock(workspace, update) {
+  const lock = await open(join(workspace.projectPath, ".publication.lock"), "a", 0o600);
+  try {
+    const helper = spawn("python3", ["-c", "import fcntl; fcntl.flock(3, fcntl.LOCK_EX)"], {
+      stdio: ["ignore", "ignore", "inherit", lock.fd],
+      timeout: 10000,
+    });
+    const [code, signal] = await once(helper, "close");
+    if (code !== 0) throw new Error(`Could not lock project publication (${signal ?? code}). Retry with resume.`);
+    return await update(join(workspace.projectPath, "project.json"));
+  } finally {
+    await lock.close();
+  }
+}
+
 export function publishJob(workspace, job) {
-  return writeJson(join(workspace.projectPath, "project.json"), {
+  return withPublicationLock(workspace, (project) => writeJson(project, {
     schema_version: "1.0",
     project_id: workspace.projectSlug,
     latest_job_id: workspace.jobId,
@@ -108,5 +128,15 @@ export function publishJob(workspace, job) {
     source: { path: job.source.path, sha256: job.source.sha256 },
     profile: job.profile,
     rights_attestation: "workspace-attested",
+  }));
+}
+
+export function withdrawPublication(workspace) {
+  return withPublicationLock(workspace, async (project) => {
+    if (!(await fileExists(project))) return;
+    const current = JSON.parse(await readFile(project, "utf8"));
+    if (current.latest_job_id === workspace.jobId) {
+      await rename(project, join(workspace.jobPath, "previous-project.json"));
+    }
   });
 }
