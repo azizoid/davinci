@@ -2,9 +2,10 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
-import { chapterBounds } from "./render.mjs";
 import { sourceRangeToFrames } from "./plan.mjs";
+import { chapterBounds } from "./render.mjs";
 import { parseRational, run, writeJson, writeText } from "./runtime.mjs";
+import { classifySourceWords } from "./word-safe.mjs";
 
 const sampleRate = 48000;
 const width = 64;
@@ -15,8 +16,10 @@ function timelineEnd(segment) {
 }
 
 // All intervals are half-open. A join belongs to the incoming segment.
-export function reviewWindows(plan, words, cues, { extraAnchors = [], preview = false } = {}) {
+export function reviewWindows(plan, words, cues, { extraAnchors = [], preview = false, probe } = {}) {
   const fps = parseRational(plan.timeline_timebase);
+  const retained = classifySourceWords({ words }, plan, probe ?? { video: { fps } })
+    .filter(entry => entry.status === "kept");
   const total = timelineEnd(plan.segments.at(-1));
   const cuts = new Set(plan.segments.slice(1).map(s => s.timeline_start_frame));
   const cards = [];
@@ -43,8 +46,8 @@ export function reviewWindows(plan, words, cues, { extraAnchors = [], preview = 
       const offset = segment.source_start_frame - segment.timeline_start_frame;
       sources.push({
         segment_id: segment.segment_id, output_frames: [from, to], source_frames: [from + offset, to + offset],
-        words: words.filter(w => w.end_s * fps > from + offset && w.start_s * fps < to + offset)
-          .map(({ id, text, start_s, end_s }) => ({ id, text, start_s, end_s })),
+        words: retained.filter(w => w.end_frame > from && w.start_frame < to)
+          .map(({ word: { id, text, start_s, end_s } }) => ({ id, text, start_s, end_s })),
       });
     }
     const captions = cues.filter(c => c.end_ms * fps > start * 1000 && c.start_ms * fps < end * 1000);
@@ -161,15 +164,16 @@ async function collectWindow(path, directory, window, rate) {
   }
 }
 
-export async function reviewRender(workspace, plan, transcript, { cues = [], warning, cueIndex, preview = false } = {}) {
+export async function reviewRender(workspace, plan, transcript, options = {}) {
+  const { cues = [], warning, cueIndex, missingWordFrame, preview = false, probe } = options;
   const directory = join(workspace.jobPath, "validation");
   const report = join(directory, "render-review.json");
   const path = join(workspace.outputPath, "final.mp4");
   const fps = parseRational(plan.timeline_timebase);
   const cue = cues[cueIndex];
-  const frame = Math.floor(cue?.start_ms * fps / 1000);
+  const frame = missingWordFrame ?? Math.floor(cue?.start_ms * fps / 1000);
   const located = frame >= 0 && frame < timelineEnd(plan.segments.at(-1));
-  const windows = reviewWindows(plan, transcript.words, cues, { extraAnchors: located ? [frame] : [], preview });
+  const windows = reviewWindows(plan, transcript.words, cues, { extraAnchors: located ? [frame] : [], preview, probe });
   const findings = [];
   if (warning) findings.push({
     kind: "caption_error", check_type: "deterministic", status: "needs_review", confidence: 1,

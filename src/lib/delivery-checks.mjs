@@ -225,7 +225,10 @@ export function verifyCaptionCues(cues, transcript, editPlan, probe) {
     }
   }
   if (wordIndex < retained.length) {
-    throw new Error(`Caption file ends before retained source word ${retained[wordIndex].word.id}.`);
+    const missing = retained[wordIndex];
+    throw Object.assign(new Error(`Caption file ends before retained source word ${missing.word.id}.`), {
+      missingWordFrame: missing.start_frame,
+    });
   }
   return { words: retained.length, cues: cues.length };
 }

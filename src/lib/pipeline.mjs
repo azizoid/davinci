@@ -456,7 +456,7 @@ export async function runResume(root, options) {
       if (!job.settings.dry_run && job.settings.render_final) {
         const renderCheck = mode === "bridge" ? "resolve_render" : "preview_render";
         await checks.check(renderCheck, () => verifyRender(join(outputPath, "final.mp4"), timing));
-        await checkRenderedTimeline(workspace, checks, job.delivery, editPlan, transcript, captions);
+        await checkRenderedTimeline(workspace, checks, job.delivery, editPlan, transcript, captions, probe);
       }
       await checks.finish();
       await writeDelivery(workspace, job.delivery, captions, target);
@@ -676,7 +676,7 @@ async function deliver(root, workspace, job, analysis, editorialPlan, bridgeOver
     // Resume revalidates the saved delivery instead of requesting another render.
     job.delivery = delivery;
     await checkpoint(workspace, job, "render_verified");
-    await checkRenderedTimeline(workspace, checks, delivery, editPlan, transcript, captions);
+    await checkRenderedTimeline(workspace, checks, delivery, editPlan, transcript, captions, probe);
   }
   await checks.finish();
   await writeDelivery(workspace, delivery, captions, target);
@@ -705,9 +705,9 @@ async function prepareResumeChecks(workspace, job) {
   return trackDeliveryChecks(reportPath, job.job_id, previous);
 }
 
-async function checkRenderedTimeline(workspace, checks, delivery, plan, transcript, captions) {
+async function checkRenderedTimeline(workspace, checks, delivery, plan, transcript, captions, probe) {
   delivery.render_review = await checks.check("render_review", () =>
-    reviewRender(workspace, plan, transcript, { ...captions, preview: delivery.mode !== "bridge" }));
+    reviewRender(workspace, plan, transcript, { ...captions, probe, preview: delivery.mode !== "bridge" }));
 }
 
 async function checkCaptionExport(workspace, job, checks, transcript, editPlan, probe, createIfMissing) {
@@ -722,7 +722,10 @@ async function checkCaptionExport(workspace, job, checks, transcript, editPlan, 
     cues = await readCaptionCues(path);
     return verifyCaptionCues(cues, transcript, editPlan, probe);
   }, { optional: true });
-  return { cues, warning: result.warning, cueIndex: result.error?.cueIndex };
+  return {
+    cues, warning: result.warning, cueIndex: result.error?.cueIndex,
+    missingWordFrame: result.error?.missingWordFrame,
+  };
 }
 
 async function writeDelivery(workspace, delivery, captions, target) {

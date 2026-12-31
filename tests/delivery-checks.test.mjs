@@ -459,8 +459,13 @@ test("a failed first review resumes from the verified render without rewriting i
   const render = join(workspace.outputPath, "final.mp4");
   const before = await stat(render, { bigint: true });
   await rm(blocker);
+  await writeFile(join(workspace.outputPath, "captions.srt"), "");
   const result = await resume();
   assert.ok(result.render_review.windows > 0);
+  const review = JSON.parse(await readFile(join(directory, "render-review.json"), "utf8"));
+  const missing = review.findings.find(f => f.kind === "caption_error");
+  assert.equal(missing.window, 6);
+  assert.ok(review.windows.some(w => w.anchor === missing.window));
   assert.equal((await stat(render, { bigint: true })).mtimeNs, before.mtimeNs);
 });
 

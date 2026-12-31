@@ -149,3 +149,16 @@ test("damaged video fails review even if the decoder conceals the missing frame"
   assert.equal(report.job_id, "damaged");
   assert.ok(Number.isInteger(report.anchor));
 });
+
+test("a removed word at the exact fractional cut stays out of retained source evidence", () => {
+  const timeline = { ...plan, segments: [
+    { timeline_start_frame: 0, source_start_frame: 0, source_end_frame: 30 },
+    { timeline_start_frame: 30, source_start_frame: 60, source_end_frame: 90 },
+  ] };
+  const [cut] = reviewWindows(timeline, [
+    { id: "outgoing", start_s: 0.9, end_s: 1.001 },
+    { id: "removed", start_s: 1.001, end_s: 1.4 },
+    { id: "incoming", start_s: 2.002, end_s: 2.2 },
+  ], []);
+  assert.deepEqual(cut.sources.map(source => source.words.map(w => w.id)), [["outgoing"], ["incoming"]]);
+});
