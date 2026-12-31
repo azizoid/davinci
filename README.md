@@ -254,10 +254,20 @@ projects/your-video/
     |-- analysis/editorial-view.md
     |-- plan/editorial-plan.json
     |-- validation/qc-report.json
+    |-- validation/render-review.json # requested renders only
+    |-- validation/render-frames/     # private JPEG samples
     `-- resolve/
 ```
 
 The `.work/` directory contains private analysis, plans, and Resolve execution artifacts. Each job records the source copy and its SHA-256. Older jobs can recover the copy by matching their saved checksum. `project.json` points to the latest published edit, and earlier output folders stay available.
+
+### Reviewing a requested render
+
+After checking a requested preview or Resolve bridge render, the editor samples the actual MP4 at every join, the beginning, quarter points, middle and end. Preview chapter starts are included too. Each window extends up to half a second on either side. An interrupted publication repeats this check on resume. Timeline-only jobs and dry runs skip it.
+
+Open the private `validation/render-review.json` beside `qc-report.json`. Match a finding’s `window` to an `anchor` in `windows` to see the JPEGs, audio measurements, SRT cues, source words and segment IDs. Frame intervals start at zero and exclude the end frame. Frame paths are relative to the validation directory. An invalid sidecar without a usable cue time is flagged for the whole timeline.
+
+A warning calls for inspection. Hard cuts and intentional pauses can trigger flags. The checks do not read text from pixels or confirm an edit’s meaning. Compare the frames and captions, then play the flagged passage. Findings are advisory and never trigger automatic repairs. If evidence collection fails, publication stops. Meaning uncertainty still stops before rendering and maps to the private draft in `review-draft/review.json`.
 
 For variable-frame-rate recordings, the editor makes a constant-frame-rate ProRes MOV and uses it for the timeline, captions, and preview. It uses the recording's nominal rate when it matches a standard edit rate, otherwise it uses 30 fps. The ProRes copy can take substantially more space than the original. Keep `media/<job-id>/edit.mov` alongside the original for as long as any published timeline references it. Constant-frame-rate recordings with a single audio track can be edited directly from the original.
 

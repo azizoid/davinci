@@ -200,11 +200,35 @@ test("selects only the requested timeline and keeps that choice through resume a
   const configured = { PROJECT_ROOT: root, EXPORT_TARGET: undefined, RESOLVE_MODE: undefined };
   const command = (args, target) => run(process.execPath, [cli, ...args],
     { env: { ...env, DAVINCHI_DATA_DIR: root, EXPORT_TARGET: target } });
-  async function checkExport({ stdout }, target) {
+  async function checkExport({ stdout, stderr }, target) {
     const jobId = stdout.match(/\[([^\]]+)\] delivery status/u)[1];
     const { manifest, work, project } = await currentJob(root, jobId);
     const output = join(project, "edits", jobId);
     const inventory = JSON.parse(await readFile(join(output, "delivery.json"), "utf8"));
+    const review = join(work, "validation/render-review.json");
+    if (manifest.settings.render_final) {
+      const report = JSON.parse(await readFile(review, "utf8"));
+      assert.equal(report.job_id, jobId);
+      assert.ok(report.windows.length >= 5);
+      for (const window of report.windows) {
+        assert.ok(window.audio.samples > 0);
+        assert.ok(window.sources.length);
+        assert.ok((await readFile(join(work, "validation", window.frames[0].path))).length > 20);
+      }
+      assert.equal(report.manual_checks[0].kind, "overlay");
+      assert.ok(!inventory.outputs.includes("render-review.json"));
+      if (manifest.delivery.warnings?.some(message => message.includes("Caption export skipped"))) {
+        assert.match(stderr, /render-review.json/u);
+        assert.match(stderr, /Caption export skipped/u);
+        assert.doesNotMatch(JSON.stringify(inventory.warnings), /Today|wrong/u);
+        const error = report.findings.find(f => f.kind === "caption_error");
+        assert.ok(report.windows.some(w => w.anchor === error.window));
+      } else {
+        assert.ok(report.windows.some(w => w.captions.length));
+        await writeFile(join(output, "captions.srt"), "1\n00:00:00,300 --> 00:00:00,500\nwrong");
+        await writeFile(review, "stale");
+      }
+    } else await assert.rejects(readFile(review), { code: "ENOENT" });
     assert.equal(manifest.settings.export_target, target);
     assert.equal(stdout.includes(`node host/import-final-cut.mjs --project source --job ${jobId}`), target === "final-cut-pro");
     for (const [editor, file, key, label] of [
@@ -222,7 +246,7 @@ test("selects only the requested timeline and keeps that choice through resume a
     return { jobId, manifest, work };
   }
 
-  const first = await checkExport(await edit(inputs, ["--render-final"], configured), "final-cut-pro");
+  const first = await checkExport(await edit(inputs, ["--render-final", "--captions"], configured), "final-cut-pro");
   assert.equal(first.manifest.delivery.status, "preview_verified");
   const jobArgs = ["--project", "source", "--job", first.jobId];
   first.manifest.state = "ready_to_publish";
@@ -358,12 +382,13 @@ test("copies the selected stream timing when MOV requires a video encoder", { sk
   assert.ok(Math.abs(prepared.audio.duration_s - original.audio.duration_s) <= 0.002);
 });
 
-test("Resolve bridge receives the same single-track file as FCPXML", { skip: !mediaAvailable }, async (t) => {
+test("Resolve bridge receives the same single-track file as FCPXML and renders once across a review retry", { skip: !mediaAvailable }, async (t) => {
   const inputs = await fixture(t);
   const tokenPath = join(inputs.root, ".work");
   await mkdir(tokenPath);
   await writeFile(join(tokenPath, "resolve-bridge.token"), "offline-fixture");
   let request;
+  let renders = 0;
   const server = createServer(async (req, res) => {
     try {
       const body = [];
@@ -373,6 +398,19 @@ test("Resolve bridge receives the same single-track file as FCPXML", { skip: !me
       const jobId = request.plan_id;
       const exportFile = join(inputs.root, "projects", "source", "edits", jobId, "resolve", basename(exportPath));
       await writeFile(exportFile, "fixture export");
+      if (request.target.render_path) {
+        renders++;
+        const last = request.segments.at(-1);
+        const frames = last.timeline_start_frame + last.source_end_frame - last.source_start_frame;
+        await run("ffmpeg", [
+          "-v", "error", "-f", "lavfi", "-i", "color=size=160x90:rate=30",
+          "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", String(frames / 30),
+          "-c:v", "libx264", "-threads", "1", "-c:a", "aac",
+          join(inputs.root, "projects", "source", "edits", jobId, "final.mp4"),
+        ]);
+        const validation = join(inputs.root, "projects", "source", ".work", jobId, "validation");
+        await writeFile(join(validation, "render-frames"), "interrupt the first review");
+      }
       const items = ["video", "audio"].flatMap((track) => request.segments.map((segment) => {
         const duration = segment.source_end_frame - segment.source_start_frame;
         return {
@@ -389,13 +427,26 @@ test("Resolve bridge receives the same single-track file as FCPXML", { skip: !me
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
-  await edit(inputs, ["--resolve-mode", "bridge", "--resolve", `http://127.0.0.1:${server.address().port}`]);
+  const endpoint = `http://127.0.0.1:${server.address().port}`;
+  const args = ["--resolve-mode", "bridge", "--resolve", endpoint];
+  await edit(inputs, args);
   const { manifest, project } = await currentJob(inputs.root);
   const preparedPath = join(project, manifest.edit_media.path);
   const xml = await readFile(manifest.delivery.fcpxml_path, "utf8");
   assert.ok(xml.includes(pathToFileURL(preparedPath).href));
   assert.equal(request.target.source_path, `/workspace/projects/source/${manifest.edit_media.path}`);
   assert.equal(await tone(preparedPath), 950);
+
+  await assert.rejects(edit(inputs, [...args, "--render-final"]), /render-frames/u);
+  const jobId = request.plan_id;
+  const { work } = await currentJob(inputs.root, jobId);
+  await rm(join(work, "validation", "render-frames"));
+  await run(process.execPath, [cli, "resume", "--project", "source", "--job", jobId, "--resolve", endpoint],
+    { env: { ...env, DAVINCHI_DATA_DIR: inputs.root } });
+  assert.equal(renders, 1);
+  const resumed = await currentJob(inputs.root, jobId);
+  assert.equal(resumed.manifest.state, "delivered");
+  assert.ok(resumed.manifest.delivery.render_review.windows > 0);
 });
 
 test("keeps all rounded fractional-rate frames when remuxing dialogue", { skip: !mediaAvailable }, async (t) => {

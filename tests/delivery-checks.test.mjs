@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -423,12 +423,77 @@ test("rechecks saved output artifacts before publishing an unfinished recorded d
         await writeFile(join(resolvePath, `AI Edit - ${workspace.jobId}.drp`), "project export fixture");
       }
 
+      const review = join(workspace.jobPath, "validation/render-review.json");
+      if (renderFinal) {
+        await writeJson(review, { status: "no_flags" });
+        await writeJson(join(workspace.jobPath, "validation/qc-report.json"), {
+          job_id: job.job_id, status: "passed", checks: [{ name: "render_review", status: "passed" }],
+        });
+      }
       await assert.rejects(resume(), file);
+      if (renderFinal) assert.equal(JSON.parse(await readFile(review, "utf8")).status, "pending");
       const report = JSON.parse(await readFile(join(workspace.jobPath, "validation", "qc-report.json"), "utf8"));
       assert.equal(report.status, "failed");
       assert.equal(report.checks.find(({ name }) => name === "captions")?.status, "passed");
       assert.equal(report.checks.find(({ name }) => name === check)?.status, "failed");
+      if (renderFinal) assert.ok(!report.checks.some(c => c.name === "render_review"));
       await assert.rejects(readFile(join(workspace.projectPath, "project.json")), { code: "ENOENT" });
     });
   }
+});
+
+test("a failed first review resumes from the verified render without rewriting it", verifiedJobOptions, async t => {
+  const { workspace, resume } = await captionJob(t);
+  const job = JSON.parse(await readFile(workspace.manifestPath, "utf8"));
+  job.settings.render_final = true;
+  await writeJson(workspace.manifestPath, job);
+  const directory = join(workspace.jobPath, "validation");
+  await mkdir(directory, { recursive: true });
+  const blocker = join(directory, "render-frames");
+  await writeFile(blocker, "prevent evidence collection");
+  await assert.rejects(resume(), /render-frames/u);
+  const failed = JSON.parse(await readFile(workspace.manifestPath, "utf8"));
+  assert.equal(failed.last_successful_state, "render_verified");
+  assert.equal(failed.delivery?.status, "preview_verified");
+  await assert.rejects(readFile(join(workspace.projectPath, "project.json")), { code: "ENOENT" });
+  const render = join(workspace.outputPath, "final.mp4");
+  const before = await stat(render, { bigint: true });
+  await rm(blocker);
+  await writeFile(join(workspace.outputPath, "captions.srt"), "");
+  const result = await resume();
+  assert.ok(result.render_review.windows > 0);
+  const review = JSON.parse(await readFile(join(directory, "render-review.json"), "utf8"));
+  const missing = review.findings.find(f => f.kind === "caption_error");
+  assert.equal(missing.window, 6);
+  assert.ok(review.windows.some(w => w.anchor === missing.window));
+  assert.equal((await stat(render, { bigint: true })).mtimeNs, before.mtimeNs);
+});
+
+test("media failures invalidate review only for unfinished render jobs", verifiedJobOptions, async t => {
+  const { workspace, resume } = await captionJob(t);
+  const job = JSON.parse(await readFile(workspace.manifestPath, "utf8"));
+  job.settings.render_final = true;
+  const review = join(workspace.jobPath, "validation/render-review.json");
+  const qc = join(workspace.jobPath, "validation/qc-report.json");
+  for (const [state, key] of [["delivered", "source"], ["ready_to_publish", "source"], ["ready_to_publish", "edit_media"]]) {
+    const saved = structuredClone(job);
+    saved.state = state;
+    saved.delivery = { job_id: job.job_id, render_review: { review_status: "no_flags" } };
+    saved[key].sha256 = "0".repeat(64);
+    await writeJson(workspace.manifestPath, saved);
+    await writeJson(review, { job_id: job.job_id, status: "no_flags" });
+    await writeJson(qc, { job_id: job.job_id, status: "passed", checks: [{ name: "render_review", status: "passed" }] });
+    await assert.rejects(resume(), key === "source" ? /original media/u : /editing media/u);
+    const completed = state === "delivered";
+    const report = JSON.parse(await readFile(qc, "utf8"));
+    assert.equal(report.status, completed ? "passed" : "pending");
+    assert.equal(report.checks.length, completed ? 1 : 0);
+    assert.equal(JSON.parse(await readFile(review, "utf8")).status, completed ? "no_flags" : "pending");
+    assert.equal(Boolean(JSON.parse(await readFile(workspace.manifestPath, "utf8")).delivery.render_review), completed);
+  }
+});
+
+test("caption validation supplies the cue index independently of the warning text", () => {
+  const cues = [{ number: "1", start_ms: 20, end_ms: 40, extraTimes: [], text: "wrong" }];
+  assert.throws(() => checks.verifyCaptionCues(cues, captionTranscript, captionPlan, captionProbe), { cueIndex: 0 });
 });

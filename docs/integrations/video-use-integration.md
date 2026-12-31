@@ -23,7 +23,7 @@ This comparison uses the original [video-use skill at `43cfc56`](https://github.
 | Caption visibility above overlays | Adapt for Resolve | Captions ship as an SRT sidecar. The preview draws chapter cards, FCPXML emits chapter markers, and the bridge builds its timeline independently of SRT. Record each path's caption mode and verify visibility over active overlays where captions are composited. [Pipeline](../../src/lib/pipeline.mjs), [preview](../../src/lib/render.mjs), [FCPXML](../../src/lib/fcpxml.mjs), [Resolve request](../../src/lib/resolve-client.mjs), [Phase 3](https://github.com/azizoid/davinci/issues/3). |
 | Transcript reuse | Already covered | `resume` and `replan` verify the pinned source and reuse saved analysis. A fresh `edit` transcribes. Keep reuse scoped to the job and its revisions. [Pipeline](../../src/lib/pipeline.mjs), [source custody](../../src/lib/workspace.mjs). |
 | On-demand visual cut review | Skip | Existing private waveforms and the saved edit plan provide source-level evidence for diagnosis. Phase 4 collects the additional frames and audio it needs around cuts in the rendered output. [Audio review](../../src/lib/audio-review.mjs), [original visual proposal](https://github.com/azizoid/davinci/issues/2). |
-| Rendered-output self-evaluation | Adapt for Resolve | Current render checks cover duration and stream presence. Inspect actual playback around joins and at the beginning, middle, and end. Record frames, audio, captions, and source context with each finding's time range, confidence, review status, and check type. [Delivery checks](../../src/lib/delivery-checks.mjs), [Phase 4](https://github.com/azizoid/davinci/issues/4). |
+| Rendered-output self-evaluation | Adapt for Resolve | The [render review](../../src/lib/render-review.mjs) follows duration and stream checks. Inspect actual playback around joins and at the beginning, middle, and end. Record frames, audio, captions, and source context with each finding's time range, confidence, review status, and check type. [Delivery checks](../../src/lib/delivery-checks.mjs), [Phase 4](https://github.com/azizoid/davinci/issues/4). |
 | Bounded repair | Adapt for Resolve | Jobs already have checkpoints and revisions. Link findings to the edit, source and output ranges, and affected caption or audio element. Apply supported reversible fixes, keep revision history and evidence, and expose unresolved findings after at most three passes. [Pipeline](../../src/lib/pipeline.mjs), [workspace](../../src/lib/workspace.mjs), [Phase 5](https://github.com/azizoid/davinci/issues/5). |
 | Project and style memory | Defer | Jobs preserve execution history and identify the latest revision. Evaluate the value of project-level style notes after the core review loop is working. [Artifact layout](../../specs/project-artifact-structure.md), [optional Phase 6](https://github.com/azizoid/davinci/issues/6). |
 | Mandatory strategy confirmation for every edit | Skip | Routine edits use DaVinci's default profile and documented escalation conditions. [Autonomy policy](../../specs/autonomous-workflow.md#default-decision-policy). |
@@ -45,6 +45,15 @@ All paths use half-open source frame intervals and contiguous output offsets. Th
 | FFmpeg preview | Up to 576 samples per edge at 48 kHz, capped at half the clip | SRT sidecar and rendered chapter cards |
 
 Regression coverage lives in the plan, pause protection, pacing, delivery checks and render audio latency suites. The 30 ms upstream fade is a reference. Native fade automation and rendered playback analysis remain outside this phase.
+
+## Phase 4 — Rendered review
+
+The private report links each finding to a window by output frame number. Each source span maps one contiguous part of that window back to the edit plan. Audio sample offsets and video change indices are relative to the window. Signals are computed from the finished mix and picture, so they also reflect grading and music.
+
+- Compare consecutive 64 × 36 grayscale frames. Flag a mean absolute difference of at least 30% of full scale.
+- Inspect 48 kHz mono samples. Flag jumps of at least 0.8 full scale and runs below 0.001 full scale for at least 200 ms. Missing audio in a window also warrants inspection.
+- Treat these thresholds as heuristics with nominal confidence 0.5. Sidecar validation failures and scheduled preview card overlaps are deterministic checks with confidence 1. Visual legibility and actual overlay placement require human review. No external model receives samples.
+- Private draft findings carry the planner’s reason and mapped source and output frames. Editorial confidence is unknown. The draft timeline is the evidence until uncertainty is resolved.
 
 ## Phases
 

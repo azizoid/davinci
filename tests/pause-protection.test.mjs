@@ -371,6 +371,9 @@ test("ambiguous edits stay private even when resuming an interrupted publish", v
   const resume = () => runResume(root, { project: "demo", job: workspace.jobId });
   const draft = await resume();
   assert.equal(draft.status, "review_required");
+  const { findings } = JSON.parse(await readFile(join(draft.draft_path, "review.json"), "utf8"));
+  assert.equal(findings[0].kind, "meaning_uncertain");
+  assert.ok(findings[0].output_frames[1] > findings[0].output_frames[0]);
   assert.equal(draft.draft_path, join(workspace.jobPath, "review-draft"));
   assert.match(await readFile(join(draft.draft_path, "resolve/timeline.fcpxml"), "utf8"), /REVIEW DRAFT/);
   // Legacy jobs wrote the public inventory and media before ready_to_publish.
