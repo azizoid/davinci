@@ -1,12 +1,12 @@
-import { readdir, writeFile } from "node:fs/promises";
+import { readdir } from "node:fs/promises";
 import { basename, join } from "node:path";
 
 import { alignedAudioFilter } from "./audio-alignment.mjs";
+import { layoutPreviewTitles } from "./preview-titles.mjs";
 import { displayDimensions, probeAudioAlignment } from "./probe.mjs";
 import { ensureDir, fileExists, parseRational, run } from "./runtime.mjs";
 
 const MUSIC_EXTENSIONS = new Set([".mp3", ".wav", ".m4a", ".aac", ".ogg", ".flac"]);
-const FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf";
 const RENDER_SAMPLE_RATE = 48000;
 // afftdn delays audio by two 12.5 ms hops; feed silence through it to recover the picture tail.
 const DENOISE_DELAY_SAMPLES = 1200;
@@ -58,7 +58,8 @@ export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, pr
   const aspect = probe.video.sample_aspect_ratio;
   const ratio = /^[1-9]\d*:[1-9]\d*$/u.test(aspect) ? aspect.split(":") : ["1", "1"];
   if (Math.abs(probe.video.rotation % 180) === 90) ratio.reverse();
-  const chapterFiles = await writeChapterTitleFiles(previewCards(plan, trimOverlaps), projectAssetsPath);
+  const { filters, skipped } = await layoutPreviewTitles(previewCards(plan), projectAssetsPath, width, height);
+  const cards = previewCards(plan, trimOverlaps, skipped);
   const dialogue = alignedAudioFilter(alignment, RENDER_SAMPLE_RATE);
   filterParts.push(
     `[0:${alignment.audio_stream_index}]${voiceFilter(dialogue)},` +
@@ -79,14 +80,10 @@ export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, pr
         `scale=${width}:${height}`,
       );
     }
-    for (const chapterFile of chapterFiles.filter((chapter) => chapter.segment_index === index)) {
-      const escapedTextPath = escapeFilterPath(chapterFile.path);
+    for (const card of cards.filter(card => card.segment_index === index)) {
       const offset = segment.timeline_start_frame;
-      const titleEnable = `between(n,${chapterFile.first - offset},${chapterFile.last - offset})`;
-      videoFilters.push(
-        `drawbox=x=0:y=h-190:w=iw:h=150:color=black@0.58:t=fill:enable='${titleEnable}'`,
-        `drawtext=fontfile=${FONT_PATH}:textfile=${escapedTextPath}:fontcolor=white:fontsize=44:box=0:x=(w-text_w)/2:y=h-135:enable='${titleEnable}'`,
-      );
+      const enable = `between(n,${card.first - offset},${card.last - offset})`;
+      videoFilters.push(`${filters.get(card.chapter_index)}:enable='${enable}'`);
     }
     // Rounding the crop to even pixels can change SAR. Concat requires every shot to agree.
     videoFilters.push(`setsar=sar=${ratio.join("/")}:max=65535`, "format=yuv420p");
@@ -125,27 +122,20 @@ export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, pr
   await run("ffmpeg", argumentsList);
   return { source_path: sourcePath, output_path: outputPath, music_track: musicPath ? basename(musicPath) : null, treatments: {
     dialogue_cleanup: true,
-    chapter_cards: chapterFiles.length,
+    chapter_cards: cards.length,
+    skipped_chapter_indices: skipped,
     reframed_segments: segments.filter((segment) => segment.framing.scale !== 1).map((segment) => segment.segment_id),
   } };
 }
 
-async function writeChapterTitleFiles(cards, projectAssetsPath) {
-  const titleFiles = [];
-  for (const card of cards) {
-    const path = join(projectAssetsPath, `chapter-${String(card.chapter_index + 1).padStart(2, "0")}.txt`);
-    await writeFile(path, card.title.replaceAll(/\s+/gu, " ").trim(), "utf8");
-    titleFiles.push({ ...card, path });
-  }
-  return titleFiles;
-}
-
 // Review and FFmpeg use the same inclusive frame bounds. A repair can only
 // shorten the outgoing title. Tied starts cannot be fixed without dropping one.
-export function previewCards(plan, trimOverlaps = false) {
+export function previewCards(plan, trimOverlaps = false, skipped = []) {
+  const hidden = new Set(skipped);
   const fps = parseRational(plan.timeline_timebase);
   const cards = [];
   for (const [index, chapter] of (plan.chapters || []).entries()) {
+    if (hidden.has(index)) continue;
     const segment = plan.segments[chapter.segment_index];
     if (!segment) continue;
     const offset = segment.timeline_start_frame;
@@ -167,8 +157,4 @@ export function previewCards(plan, trimOverlaps = false) {
     }
   }
   return cards;
-}
-
-function escapeFilterPath(path) {
-  return `'${path.replaceAll("\\", "/").replaceAll(":", "\\:").replaceAll("'", "\\'")}'`;
 }

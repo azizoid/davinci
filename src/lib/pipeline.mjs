@@ -754,18 +754,24 @@ async function writeDelivery(workspace, delivery, captions, target) {
   const { resolveXml, bundleXml } = timelineFiles(workspace.outputPath, target);
   if (resolveXml) outputs.push(RESOLVE_TIMELINE);
   if (bundleXml) outputs.push(FINAL_CUT_BUNDLE);
+  const warnings = [];
   if (captions?.warning) {
-    delivery.warnings = ["Caption export skipped. See the private validation/qc-report.json for details."];
-  } else {
-    delete delivery.warnings;
-    if (captions) outputs.push("captions.srt");
+    warnings.push("Caption export skipped. See the private validation/qc-report.json for details.");
+  } else if (captions) {
+    outputs.push("captions.srt");
+  }
+  const skipped = treatments?.preview?.skipped_chapter_indices?.length;
+  if (skipped) {
+    const count = `${skipped} preview chapter card${skipped === 1 ? "" : "s"}`;
+    warnings.push(`Skipped ${count} that did not fit safely. All chapters remain in chapters.json.`);
   }
   if (delivery.render_review?.findings) {
-    delivery.warnings ??= [];
     const { findings, passes } = delivery.render_review;
     const count = `${findings} unresolved finding${findings === 1 ? "" : "s"}`;
-    delivery.warnings.push(`Review ${count} after ${passes} pass${passes === 1 ? "" : "es"} in .work/${job_id}/validation/render-review.json.`);
+    warnings.push(`Review ${count} after ${passes} pass${passes === 1 ? "" : "es"} in .work/${job_id}/validation/render-review.json.`);
   }
+  if (warnings.length) delivery.warnings = warnings;
+  else delete delivery.warnings;
   if (delivery.drt_path) {
     outputs.push(DRT);
     if (delivery.treatments.drt.media_file) outputs.push(delivery.treatments.drt.media_file);

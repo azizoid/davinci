@@ -224,7 +224,9 @@ docker compose run --rm -e RESOLVE_MODE=bridge editor edit --target resolve --so
 
 Bridge mode creates and saves an editable Resolve project and timeline, then applies native Voice Isolation to audio track 1 at 70%. It does not render an MP4 unless `--render-final` is added. If Voice Isolation is unavailable in the installed edition or version, the timeline is still created and the command reports that the effect was skipped.
 
-FCPXML, the FFmpeg preview, and bridge mode read the saved cuts and punch-ins from `plan/edit-plan.json`. Chapter titles are written to `chapters.json`. FCPXML includes chapter markers, and previews include chapter cards. Bridge mode records whether Resolve applied the requested punch-ins and Voice Isolation.
+FCPXML, the FFmpeg preview, and bridge mode read the saved cuts and punch-ins from `plan/edit-plan.json`. Chapter titles are written to `chapters.json`. FCPXML includes chapter markers. Bridge mode records whether Resolve applied the requested punch-ins and Voice Isolation.
+
+In an FFmpeg preview, the editor sizes each chapter card for the displayed frame after rotation. It can wrap the title onto two lines and keeps the text and background at least 5% from each edge. If a card cannot fit at a readable size, the editor skips that card and warns in `delivery.json`. The original chapter stays in `chapters.json` and the editable timelines keep their markers. Check the preview with your preferred subtitle settings to judge readability.
 
 The planner uses `protected_ranges` for deliberate pauses and reactions. When uncertainty could change meaning, `review_ranges` keep those passages and stop a live job at **review_required**. The private XML timeline and `review.json` are in `projects/<video-slug>/.work/<job-id>/review-draft/`. If an interrupted job already wrote delivery files, the editor moves them into the same private job directory under `withdrawn-output/` and renames the inventory to `previous-delivery.json`. Resolve automation, rendering and publication wait for a new editorial decision. After resolving the ambiguity, use `replan` with a fresh selection. Reusing the same editorial plan preserves its review requirement.
 
@@ -266,7 +268,7 @@ The `.work/` directory contains private analysis, plans, and Resolve execution a
 
 ### Reviewing a requested render
 
-After checking a requested preview or Resolve bridge render, the editor samples the actual MP4 at every join, the beginning, quarter points, middle and end. Preview chapter starts are included too. Each window extends up to half a second on either side. On resume the editor verifies the outputs and can reuse a matching completed review. Timeline-only jobs and dry runs skip it.
+After checking a requested preview or Resolve bridge render, the editor samples the actual MP4 at every join, the beginning, quarter points, middle and end. The editor also samples the start of each visible preview card. Each window extends up to half a second on either side. On resume the editor verifies the outputs and can reuse a matching completed review. Timeline-only jobs and dry runs skip it.
 
 Open the private `validation/render-review.json` beside `qc-report.json`. Match a finding’s `window` to an `anchor` in `windows` to see the JPEGs, audio measurements, SRT cues, source words and segment IDs. Frame intervals start at zero and exclude the end frame. Frame paths are relative to the validation directory. An invalid sidecar without a usable cue time is flagged for the whole timeline.
 
@@ -277,7 +279,7 @@ A warning calls for inspection. Hard cuts and intentional pauses can trigger fla
 The first inspection counts toward a **three-pass limit per job**. Each correction requires a follow-up inspection. The third pass never changes the output. The editor stops early when no safe action remains.
 
 - If a requested caption file is missing, the editor can restore it from the saved words and edit plan. It leaves existing files alone, including invalid or manually edited ones.
-- If chapter cards overlap in an unchanged FFmpeg preview, the editor can shorten the earlier card to end just before the next one. It verifies the replacement and saves the original. This requires another local encode and space for both files. Previews with external music, unknown ownership or simultaneous title starts stay unchanged. No correction requests another Resolve render.
+- If chapter cards overlap in an unchanged FFmpeg preview, the editor can shorten the earlier card to end just before the next one. It verifies the replacement and saves the original. This requires another local encode and space for both files. Previews with external music, unknown ownership, simultaneous title starts or no saved card selection stay unchanged. No correction requests another Resolve render.
 
 Open the job’s private `validation/repair-history.json` for the pass numbers, evidence paths, repeated findings and unresolved IDs. Each numbered report links the affected segment, source and output frames to the picture, audio samples, title or caption. A failed inspection consumes a pass. Resume keeps the same budget. If the outputs have changed after three passes, inspect the saved evidence and use a new revision for further work.
 
