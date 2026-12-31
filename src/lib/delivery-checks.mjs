@@ -25,7 +25,7 @@ export function trackDeliveryChecks(reportPath, jobId, previous) {
         if (optional) {
           record({ name, status: "warning", message });
           await writeJson(reportPath, report);
-          return { warning: message };
+          return { warning: message, error };
         }
         report.status = "failed";
         record({ name, status: "failed", message });
@@ -176,10 +176,13 @@ export async function readCaptionCues(srtPath) {
 }
 
 export async function verifyCaptions(srtPath, transcript, editPlan, probe) {
+  return verifyCaptionCues(await readCaptionCues(srtPath), transcript, editPlan, probe);
+}
+
+export function verifyCaptionCues(cues, transcript, editPlan, probe) {
   const classified = classifySourceWords(transcript, editPlan, probe);
   assertWholeWords(classified);
   const retained = classified.filter(({ status }) => status === "kept");
-  const cues = await readCaptionCues(srtPath);
   const fps = parseRational(editPlan.timeline_timebase || probe.video.fps_expression) || probe.video.fps;
   const frameMs = 1000 / fps;
   const final = editPlan.segments.at(-1);
@@ -190,14 +193,15 @@ export async function verifyCaptions(srtPath, transcript, editPlan, probe) {
   let previousEnd = 0;
   let wordIndex = 0;
   for (const [cueIndex, cue] of cues.entries()) {
+    const cueError = detail => Object.assign(new Error(`Caption cue ${cueIndex + 1} ${detail}`), { cueIndex });
     const { number, start_ms: start, end_ms: end, text, extraTimes } = cue;
     if (number.trim() !== String(cueIndex + 1) || extraTimes.length || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)
       || start < previousEnd || end <= start || end > durationMs) {
-      throw new Error(`Caption cue ${cueIndex + 1} has invalid time or ordering.`);
+      throw cueError(`has invalid time or ordering.`);
     }
     previousEnd = end;
 
-    if (!text) throw new Error(`Caption cue ${cueIndex + 1} has no text.`);
+    if (!text) throw cueError(`has no text.`);
     const terms = text.split(/\s+/u);
     const first = retained[wordIndex];
     let last;
@@ -205,10 +209,10 @@ export async function verifyCaptions(srtPath, transcript, editPlan, probe) {
     let termIndex = 0;
     while (termIndex < terms.length) {
       const match = retained[wordIndex];
-      if (!match) throw new Error(`Caption cue ${cueIndex + 1} contains unexpected text: ${terms[termIndex]}.`);
+      if (!match) throw cueError(`contains unexpected text: ${terms[termIndex]}.`);
       const expected = match.word.text.trim().split(/\s+/u);
       if (expected.some((term, offset) => term !== terms[termIndex + offset])) {
-        throw new Error(`Caption cue ${cueIndex + 1} differs from source word ${match.word.id} (${match.word.text}).`);
+        throw cueError(`differs from source word ${match.word.id} (${match.word.text}).`);
       }
       last = match;
       latestEndFrame = Math.max(latestEndFrame, match.end_frame);
@@ -217,7 +221,7 @@ export async function verifyCaptions(srtPath, transcript, editPlan, probe) {
     }
     if (Math.abs(start - Math.round(first.start_frame * frameMs)) > toleranceMs
       || Math.abs(end - Math.round(latestEndFrame * frameMs)) > toleranceMs) {
-      throw new Error(`Caption cue ${cueIndex + 1} times differ from source words ${first.word.id}–${last.word.id}.`);
+      throw cueError(`times differ from source words ${first.word.id}–${last.word.id}.`);
     }
   }
   if (wordIndex < retained.length) {

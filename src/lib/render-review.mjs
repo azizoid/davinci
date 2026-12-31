@@ -15,7 +15,7 @@ function timelineEnd(segment) {
 }
 
 // All intervals are half-open. A join belongs to the incoming segment.
-export function reviewWindows(plan, words, cues, extraAnchors = [], preview = false) {
+export function reviewWindows(plan, words, cues, { extraAnchors = [], preview = false } = {}) {
   const fps = parseRational(plan.timeline_timebase);
   const total = timelineEnd(plan.segments.at(-1));
   const cuts = new Set(plan.segments.slice(1).map(s => s.timeline_start_frame));
@@ -132,13 +132,17 @@ async function collectWindow(path, directory, window, rate) {
   const temp = await mkdtemp(join(tmpdir(), "render-review-"));
   try {
     // Decode one bounded interval once. Sample video on the plan clock even for VFR input.
-    const { stdout } = await run("ffmpeg", [
-      "-v", "error", "-nostdin", "-ss", (start / fps).toFixed(6), "-t", ((end - start) / fps).toFixed(6), "-i", path,
+    const { stdout, stderr } = await run("ffmpeg", [
+      "-v", "error", "-xerror", "-nostdin", "-ss", (start / fps).toFixed(6), "-t", ((end - start) / fps).toFixed(6), "-i", path,
       "-filter_complex", "[0:v:0]fps=" + rate + ":start_time=0,trim=end_frame=" + (end - start) + ",split[a][b];[a]scale=320:-2[image];[b]scale=64:36,format=gray[gray]",
       "-map", "[image]", "-threads", "1", "-q:v", "3", "-start_number", "0", join(temp, "%d.jpg"),
       "-map", "[gray]", "-threads", "1", "-f", "rawvideo", "pipe:1",
       "-map", "0:a:0", "-af", audioFilter, "-ac", "1", "-f", "s16le", join(temp, "audio.raw"),
-    ], { encoding: "buffer" });
+    ], { encoding: "buffer" }).catch(cause => {
+      throw new Error(`Could not decode render at review anchor ${window.anchor}.`, { cause });
+    });
+    // Some demuxers report errors without setting a failing exit status.
+    if (stderr.length) throw new Error(`Decode error at review anchor ${window.anchor}: ${stderr.toString().slice(0, 300)}`);
     window.audio = measureAudio(await readFile(join(temp, "audio.raw")));
     window.video = measureVideo(stdout);
     const pivot = window.anchor - start;
@@ -157,15 +161,15 @@ async function collectWindow(path, directory, window, rate) {
   }
 }
 
-export async function reviewRender(workspace, plan, transcript, cues, warning, preview) {
+export async function reviewRender(workspace, plan, transcript, { cues = [], warning, cueIndex, preview = false } = {}) {
   const directory = join(workspace.jobPath, "validation");
   const report = join(directory, "render-review.json");
   const path = join(workspace.outputPath, "final.mp4");
   const fps = parseRational(plan.timeline_timebase);
-  const cue = cues[Number(warning?.match(/Caption cue (\d+)/u)?.[1]) - 1];
+  const cue = cues[cueIndex];
   const frame = Math.floor(cue?.start_ms * fps / 1000);
   const located = frame >= 0 && frame < timelineEnd(plan.segments.at(-1));
-  const windows = reviewWindows(plan, transcript.words, cues, located ? [frame] : [], preview);
+  const windows = reviewWindows(plan, transcript.words, cues, { extraAnchors: located ? [frame] : [], preview });
   const findings = [];
   if (warning) findings.push({
     kind: "caption_error", check_type: "deterministic", status: "needs_review", confidence: 1,
@@ -174,7 +178,12 @@ export async function reviewRender(workspace, plan, transcript, cues, warning, p
   // Invalidate prior evidence before replacing any frames on resume.
   await writeJson(report, { job_id: plan.plan_id, status: "collecting" });
   for (const window of windows) {
-    await collectWindow(path, directory, window, plan.timeline_timebase);
+    try {
+      await collectWindow(path, directory, window, plan.timeline_timebase);
+    } catch (error) {
+      await writeJson(report, { job_id: plan.plan_id, status: "failed", anchor: window.anchor, message: error.message.slice(0, 500) });
+      throw error;
+    }
     findings.push(...inspectWindow(window));
   }
   const status = findings.length ? "needs_review" : "no_flags";

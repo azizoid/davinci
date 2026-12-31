@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import { alignedAudioFilter, ANALYSIS_SAMPLE_RATE, AUDIO_ANALYSIS_MANIFEST, createAudioAnalysisManifest, proveLegacyAudioMapping } from "./audio-alignment.mjs";
 import { measurePauseEvidence, writeAudioCutReviews } from "./audio-review.mjs";
-import { readCaptionCues, trackDeliveryChecks, verifyCaptions, verifyEditPlan, verifyFcpXml, verifyProjectExport, verifyRender, verifyResolveSnapshot, verifyReviewCoverage, verifySavedPauseProtection } from "./delivery-checks.mjs";
+import { readCaptionCues, trackDeliveryChecks, verifyCaptionCues, verifyEditPlan, verifyFcpXml, verifyProjectExport, verifyRender, verifyResolveSnapshot, verifyReviewCoverage, verifySavedPauseProtection } from "./delivery-checks.mjs";
 import { DRT, dialogueFile, finishResolve, resolveVoice, verifyNative } from "./drt.mjs";
 import { buildCodexRequest, buildEditorialView, createEditorialPlan, finalizeEditorialPlan, validateRanges } from "./editor.mjs";
 import { editorialSettings } from "./editorial-providers.mjs";
@@ -375,26 +375,13 @@ export async function runResume(root, options) {
   const workspace = requestedJob(root, options, "resume");
   if (!(await fileExists(workspace.manifestPath))) throw new Error(`No saved job ${workspace.jobId} in project ${workspace.projectSlug}.`);
   return runJob(workspace, null, async (job) => {
+    job.settings ??= { resolve_mode: "fcpxml", render_final: false, dry_run: false };
+    const complete = job.delivery && ["delivered", "dry_run_complete"].includes(job.state);
+    const checks = complete ? null : await prepareResumeChecks(workspace, job);
     job.source = await verifyJobSource(workspace, job.source);
     const verifiedEditMedia = job.edit_media
       ? await verifyJobEditMedia(workspace, job.source, job.edit_media, { sourceVerified: true }) : null;
-    job.settings ??= { resolve_mode: "fcpxml", render_final: false, dry_run: false };
-    if (job.delivery && ["delivered", "dry_run_complete"].includes(job.state)) return job.delivery;
-    if (job.settings.render_final && !job.settings.dry_run) {
-      const validation = join(workspace.jobPath, "validation");
-      const review = join(validation, "render-review.json");
-      if (await fileExists(review)) await writeJson(review, { job_id: job.job_id, status: "pending" });
-      if (job.delivery) delete job.delivery.render_review;
-      const qc = join(validation, "qc-report.json");
-      if (await fileExists(qc)) {
-        const previous = await readJson(qc);
-        if (previous.job_id === job.job_id && Array.isArray(previous.checks)) {
-          previous.status = "pending";
-          previous.checks = previous.checks.filter(c => c.name !== "render_review");
-          await writeJson(qc, previous);
-        }
-      }
-    }
+    if (complete) return job.delivery;
     // Before target selection, jobs always included Resolve. Retain any recorded bundle.
     job.settings.export_target ??= job.delivery?.final_cut_pro_path ? "both" : "resolve";
     const editorialPath = join(workspace.planPath, "editorial-plan.json");
@@ -438,9 +425,6 @@ export async function runResume(root, options) {
       if (editPlan.plan_id !== job.job_id) throw new Error("Saved edit plan belongs to a different job.");
       // Rebuild only the private draft if an older job stopped just before publication.
       if (needsReview(job, editPlan, editorial)) return deliver(root, workspace, job, analysis, editorial, options.resolve);
-      const reportPath = join(workspace.jobPath, "validation", "qc-report.json");
-      const previous = (await fileExists(reportPath)) ? await readJson(reportPath) : null;
-      const checks = trackDeliveryChecks(reportPath, job.job_id, previous);
       const timing = await checks.check("edit_plan", () => verifyEditPlan(editPlan, probe, sourceTiming, transcript));
       await checks.check("review_coverage", () => verifyReviewCoverage(editPlan, protectedPassages(editPlan, editorial), probe));
       await checks.check("pause_protection", () => verifySavedPauseProtection(editPlan, analysis, editorial, job.settings.pacing));
@@ -701,31 +685,44 @@ async function deliver(root, workspace, job, analysis, editorialPlan, bridgeOver
   return delivery;
 }
 
+// A failed source check must not leave the previous render marked as reviewed.
+async function prepareResumeChecks(workspace, job) {
+  const render = job.settings.render_final && !job.settings.dry_run;
+  if (!job.delivery && !render) return null;
+  const validation = join(workspace.jobPath, "validation");
+  if (render) {
+    const review = join(validation, "render-review.json");
+    if (job.delivery) delete job.delivery.render_review;
+    if (await fileExists(review)) await writeJson(review, { job_id: job.job_id, status: "pending" });
+  }
+  const reportPath = join(validation, "qc-report.json");
+  const previous = await fileExists(reportPath) ? await readJson(reportPath) : null;
+  if (render && previous?.job_id === job.job_id && Array.isArray(previous.checks)) {
+    previous.status = "pending";
+    previous.checks = previous.checks.filter(c => c.name !== "render_review");
+    await writeJson(reportPath, previous);
+  }
+  return trackDeliveryChecks(reportPath, job.job_id, previous);
+}
+
 async function checkRenderedTimeline(workspace, checks, delivery, plan, transcript, captions) {
-  delivery.render_review = await checks.check("render_review", async () => {
-    const path = join(workspace.outputPath, "captions.srt");
-    let cues = [];
-    if (captions) {
-      try {
-        cues = await readCaptionCues(path);
-      } catch (error) {
-        if (!captions.warning) throw error;
-      }
-    }
-    return reviewRender(workspace, plan, transcript, cues, captions?.warning, delivery.mode !== "bridge");
-  });
+  delivery.render_review = await checks.check("render_review", () =>
+    reviewRender(workspace, plan, transcript, { ...captions, preview: delivery.mode !== "bridge" }));
 }
 
 async function checkCaptionExport(workspace, job, checks, transcript, editPlan, probe, createIfMissing) {
   // Jobs written before the captions option always requested the sidecar.
   if (job.settings.captions === false) return null;
   const path = join(workspace.outputPath, "captions.srt");
-  return checks.check("captions", async () => {
+  let cues = [];
+  const result = await checks.check("captions", async () => {
     if (createIfMissing && !(await fileExists(path))) {
       await writeText(path, buildSrt(transcript, editPlan, probe));
     }
-    return verifyCaptions(path, transcript, editPlan, probe);
+    cues = await readCaptionCues(path);
+    return verifyCaptionCues(cues, transcript, editPlan, probe);
   }, { optional: true });
+  return { cues, warning: result.warning, cueIndex: result.error?.cueIndex };
 }
 
 async function writeDelivery(workspace, delivery, captions, target) {

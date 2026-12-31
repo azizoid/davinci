@@ -463,3 +463,32 @@ test("a failed first review resumes from the verified render without rewriting i
   assert.ok(result.render_review.windows > 0);
   assert.equal((await stat(render, { bigint: true })).mtimeNs, before.mtimeNs);
 });
+
+test("media failures invalidate review only for unfinished render jobs", verifiedJobOptions, async t => {
+  const { workspace, resume } = await captionJob(t);
+  const job = JSON.parse(await readFile(workspace.manifestPath, "utf8"));
+  job.settings.render_final = true;
+  const review = join(workspace.jobPath, "validation/render-review.json");
+  const qc = join(workspace.jobPath, "validation/qc-report.json");
+  for (const [state, key] of [["delivered", "source"], ["ready_to_publish", "source"], ["ready_to_publish", "edit_media"]]) {
+    const saved = structuredClone(job);
+    saved.state = state;
+    saved.delivery = { job_id: job.job_id, render_review: { review_status: "no_flags" } };
+    saved[key].sha256 = "0".repeat(64);
+    await writeJson(workspace.manifestPath, saved);
+    await writeJson(review, { job_id: job.job_id, status: "no_flags" });
+    await writeJson(qc, { job_id: job.job_id, status: "passed", checks: [{ name: "render_review", status: "passed" }] });
+    await assert.rejects(resume(), key === "source" ? /original media/u : /editing media/u);
+    const completed = state === "delivered";
+    const report = JSON.parse(await readFile(qc, "utf8"));
+    assert.equal(report.status, completed ? "passed" : "pending");
+    assert.equal(report.checks.length, completed ? 1 : 0);
+    assert.equal(JSON.parse(await readFile(review, "utf8")).status, completed ? "no_flags" : "pending");
+    assert.equal(Boolean(JSON.parse(await readFile(workspace.manifestPath, "utf8")).delivery.render_review), completed);
+  }
+});
+
+test("caption validation supplies the cue index independently of the warning text", () => {
+  const cues = [{ number: "1", start_ms: 20, end_ms: 40, extraTimes: [], text: "wrong" }];
+  assert.throws(() => checks.verifyCaptionCues(cues, captionTranscript, captionPlan, captionProbe), { cueIndex: 0 });
+});
