@@ -58,16 +58,16 @@ async function loadHistory(validation, job, plan, transcript) {
 }
 
 function correction(context, report, history, inputs) {
-  const { job, plan } = context;
+  const { job, plan, skippedChapters } = context;
   const attempted = type => history.passes.some(p => p.repair?.type === type);
   const flagged = kind => report.findings.some(f => f.kind === kind && f.check_type === "deterministic");
   if (flagged("caption_error") && job.settings.captions !== false && inputs.captions === "missing" && !attempted(RESTORE)) {
     return RESTORE;
   }
   if (flagged("overlay_overlap") && !attempted(TRIM) && job.settings.resolve_mode !== "bridge"
-    && !job.settings.music_path && job.preview_identity?.media === inputs.media
+    && Array.isArray(skippedChapters) && !job.settings.music_path && job.preview_identity?.media === inputs.media
     && job.preview_identity.plan === history.plan_sha256) {
-    const cards = previewCards(plan, true);
+    const cards = previewCards(plan, true, skippedChapters);
     if (cards.every((card, i) => !i || cards[i - 1].last < card.first)) return TRIM;
   }
   return null;
@@ -83,10 +83,13 @@ async function stageCorrection(context, pass, directory) {
     return path;
   }
   const path = join(directory, "candidate.mp4");
-  await renderFinalMedia({
+  const render = await renderFinalMedia({
     sourcePath: join(workspace.projectPath, job.edit_media.path), outputPath: path,
     projectAssetsPath: join(directory, "assets"), plan, probe, alignment, trimOverlaps: true,
   });
+  if (!isDeepStrictEqual(render.treatments.skipped_chapter_indices, context.skippedChapters)) {
+    throw new Error("Title correction would change which chapter cards are visible.");
+  }
   pass.repair.verification = await verifyRender(path, timing);
   const backup = join(directory, "original.mp4");
   await copyFile(join(workspace.outputPath, "final.mp4"), backup, constants.COPYFILE_EXCL);
@@ -168,7 +171,8 @@ async function inspect(context, history, inputs, save) {
   const current = join(validation, "render-review.json");
   try {
     const report = await reviewRender(workspace, plan, analysis.transcript, {
-      ...captions, probe: analysis.probe, pass: number, preview: job.settings.resolve_mode !== "bridge", trimOverlaps,
+      ...captions, probe: analysis.probe, pass: number, preview: job.settings.resolve_mode !== "bridge",
+      trimOverlaps, skippedChapters: context.skippedChapters,
     });
     if (await sha256(context.mediaPath) !== inputs.media
       || (captions && await captionFingerprint(context.captionPath) !== inputs.captions)) {
@@ -210,7 +214,10 @@ export async function reviewAndRepair({ workspace, job, plan, analysis, timing, 
   const historyPath = join(validation, "repair-history.json");
   const mediaPath = join(workspace.outputPath, "final.mp4");
   const captionPath = join(workspace.outputPath, "captions.srt");
-  const context = { workspace, job, plan, analysis, timing, captions, validation, mediaPath, captionPath };
+  // A legacy preview predates safe placement. Review its original schedule but
+  // never regenerate it with a different layout as part of a timing correction.
+  const skippedChapters = job.delivery.treatments?.preview?.skipped_chapter_indices;
+  const context = { workspace, job, plan, analysis, timing, captions, validation, mediaPath, captionPath, skippedChapters };
   const history = await loadHistory(validation, job, plan, analysis.transcript);
   const save = () => writeJson(historyPath, history);
   const inputs = {

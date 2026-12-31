@@ -16,13 +16,14 @@ function timelineEnd(segment) {
 }
 
 // All intervals are half-open. A join belongs to the incoming segment.
-export function reviewWindows(plan, words, cues, { extraAnchors = [], preview = false, trimOverlaps = false, probe } = {}) {
+export function reviewWindows(plan, words, cues, options = {}) {
+  const { extraAnchors = [], preview = false, trimOverlaps = false, skippedChapters, probe } = options;
   const fps = parseRational(plan.timeline_timebase);
   const retained = classifySourceWords({ words }, plan, probe ?? { video: { fps } })
     .filter(entry => entry.status === "kept");
   const total = timelineEnd(plan.segments.at(-1));
   const cuts = new Set(plan.segments.slice(1).map(s => s.timeline_start_frame));
-  const cards = preview ? previewCards(plan, trimOverlaps) : [];
+  const cards = preview ? previewCards(plan, trimOverlaps, skippedChapters) : [];
   const anchors = new Set([...cuts, 0, Math.floor(total / 4), Math.floor(total / 2),
     Math.floor(3 * total / 4), total - 1, ...extraAnchors, ...cards.map(c => c.first)]);
   const radius = Math.ceil(fps / 2);
@@ -187,7 +188,7 @@ function affectedElement(kind, window, fps) {
 }
 
 export async function reviewRender(workspace, plan, transcript, options = {}) {
-  const { cues = [], warning, cueIndex, missingWordFrame, preview = false, probe, trimOverlaps, pass } = options;
+  const { cues = [], warning, cueIndex, missingWordFrame, pass } = options;
   const framesPath = pass ? join("render-frames", `pass-${pass}`) : "render-frames";
   const directory = join(workspace.jobPath, "validation");
   const report = join(directory, "render-review.json");
@@ -196,7 +197,7 @@ export async function reviewRender(workspace, plan, transcript, options = {}) {
   const cue = cues[cueIndex];
   const frame = missingWordFrame ?? Math.floor(cue?.start_ms * fps / 1000);
   const located = frame >= 0 && frame < timelineEnd(plan.segments.at(-1));
-  const windows = reviewWindows(plan, transcript.words, cues, { extraAnchors: located ? [frame] : [], preview, trimOverlaps, probe });
+  const windows = reviewWindows(plan, transcript.words, cues, { ...options, extraAnchors: located ? [frame] : [] });
   const findings = [];
   if (warning) findings.push(linkFinding(plan, {
     kind: "caption_error", check_type: "deterministic", status: "needs_review", confidence: 1,

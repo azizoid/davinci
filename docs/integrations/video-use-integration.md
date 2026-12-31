@@ -67,7 +67,7 @@ A retry compares input fingerprints with the last pass and reconciles an interru
 
 ## Phase 6 — Treatments and project memory
 
-[Issue #6](https://github.com/azizoid/davinci/issues/6) asks which techniques fit the existing exports. These decisions cover the pipeline at `7089ef2`. Only safe areas need new implementation among the accepted items. This assessment leaves all exports and job settings unchanged.
+[Issue #6](https://github.com/azizoid/davinci/issues/6) asks which techniques fit the existing exports. The assessment used `7089ef2` as its baseline. The first implementation covers safe placement of preview titles.
 
 | Candidate | Decision | Rationale and export mapping |
 | --- | --- | --- |
@@ -75,14 +75,16 @@ A retry compares input fingerprints with the last pass and reconciles an interru
 | Captions | Accepted | Keep the optional [SRT sidecar](../../src/lib/plan.mjs) across exports. [Delivery checks](../../src/lib/delivery-checks.mjs) can verify text and timing against retained speech. The player or editor controls placement. Defer styling and burn-in. A future Resolve subtitle track would need an import and re-export test for cue timing and text. |
 | Titles | Accepted | Keep frame-based chapter metadata so editors can navigate without committing to a graphic. The [native DRT path](../../host/finish.lua) requests timeline markers, [FCPXML](../../src/lib/fcpxml.mjs) writes chapter markers and the [standard bridge](../../host/resolve_bridge.py) leaves chapters in `chapters.json`. Only the requested [MP4 preview](../../src/lib/render.mjs) draws cards. Defer generated Resolve title clips until a visible, editable title is required. |
 | Automatic animation | Rejected | The current framing controls apply a static transform per segment. Baking motion graphics into a preview would leave the editable timelines without matching controls. Reconsider editable Fusion clips only for a specific motion design brief. |
-| Safe areas | Accepted | Prioritize fitting visible preview cards inside the output frame. [Review](../../src/lib/render-review.mjs) and [repair](../../src/lib/repair.mjs) address timing overlaps but cannot establish whether the text fits. Timeline markers occupy no picture area. Future native titles would need their own placement checks. |
+| Safe areas | Accepted | Measure the text and background before adding each preview card. Timeline markers occupy no picture area. Future native titles would need their own placement checks. |
 | Project and style memory | Deferred | A job already records its settings and revisions can reuse saved analysis. Revisit opt-in preferences if users repeatedly apply the same overrides within a project. A running session log would retain unrelated material and could silently alter later edits. |
 
-### Recommended next change — Preview title placement
+### Preview title placement
 
-The renderer centers a 44 px title at `y=h-135`. On a 160 × 90 frame the text starts at −45 px. A line wider than the frame also starts off screen. Shortening a card cannot correct either problem.
+The [title layout](../../src/lib/preview-titles.mjs) measures the padded card with FFprobe on synthetic frames using the same `drawtext` geometry as the MP4 preview. It uses the dimensions after rotation, tries up to three font sizes down to a minimum of 12 px and can wrap once at a word boundary. The entire card must fit in the lower part of the picture with at least 5% clearance from every edge. Title text is literal, including percent signs.
 
-Plan this change separately. Calculate margins from the displayed frame after rotation, measure the text and its background, and wrap or scale within a readable range. If no layout fits, omit only the visible card, warn in the delivery report and retain the chapter metadata. Verify bounds on landscape, portrait, rotated and small fixtures with long words and multilingual titles. Check that card timing, chapter data and SRT cues stay intact. Playback with the intended subtitle settings is still needed to judge readability, face coverage and overlap with captions.
+If no candidate fits, the preview omits the card. The delivery records its zero-based chapter index and a warning. The original chapters, timeline markers and SRT cues stay intact. [Review](../../src/lib/render-review.mjs) and [repair](../../src/lib/repair.mjs) use the saved selection before checking overlaps or shortening cards. For older previews without a saved selection, review flags overlaps and leaves the picture unchanged.
+
+[Preview tests](../../tests/preview-titles.test.mjs) check decoded frames for text, background, margins and start time. [Repair tests](../../tests/repair.test.mjs) cover omissions, timing and resume. Playback with the intended subtitle settings is still needed to judge readability, face coverage and overlap with captions.
 
 ### If project preferences become useful
 
@@ -99,7 +101,7 @@ For a new edit, explicit options would take precedence over opted-in preferences
 | 3. Resolve editing craft rules | Adapt selected rules such as word-safe boundaries, frame alignment, useful padding, cadence-aware pauses, meaningful audio events, short fades, and caption timing/order. Check the FCPXML, bridge, and preview paths, and encode only invariants that are missing. Keep uncertain, meaning-changing cuts reviewable. | [#3](https://github.com/azizoid/davinci/issues/3) |
 | 4. Rendered-timeline review | Apply the Phase 3 rules to the finished render. Locate cut boundaries from the saved edit plan and collect frames, audio evidence, captions, and source context at cuts and representative points. Record findings with source and output ranges and distinguish deterministic checks from model or human judgment. | [#4](https://github.com/azizoid/davinci/issues/4) |
 | 5. Bounded review and repair | Connect review findings to edits and source/output ranges. Apply only supported, reversible corrections, preserve revisions and resumable job state, and cap automatic review/repair at three passes. Leave unresolved findings visible for a person. Depends on Phase 4. | [#5](https://github.com/azizoid/davinci/issues/5) |
-| [6. Optional treatments and project memory](#phase-6--treatments-and-project-memory) | Keep SDR correction, SRT and chapter metadata. Prioritize safe preview title placement, defer style memory and skip automatic animation. | [#6](https://github.com/azizoid/davinci/issues/6) |
+| [6. Optional treatments and project memory](#phase-6--treatments-and-project-memory) | Keep SDR correction, SRT and chapter metadata. Fit preview titles inside safe margins, defer style memory and skip automatic animation. | [#6](https://github.com/azizoid/davinci/issues/6) |
 
 ## Sequence and guardrails
 

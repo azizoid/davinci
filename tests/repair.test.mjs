@@ -154,3 +154,57 @@ test("an externally changed preview cannot be replaced after interrupted review"
   assert.ok(history.unresolved.includes("overlay_overlap:24"));
   assert.match(delivery.warnings.join(" "), /render-review.json/u);
 });
+
+test("an oversized preview title keeps its metadata and never triggers overlap repair, even on resume", verifiedJobOptions, async t => {
+  const title = "W".repeat(100);
+  const f = await fixture(t, [{ start_ms: 0, title: "First" }, { start_ms: 800, title }]);
+  const delivery = await f.resume();
+  assert.equal(delivery.treatments.preview.chapter_cards, 1);
+  assert.deepEqual(delivery.treatments.preview.skipped_chapter_indices, [1]);
+  assert.equal(delivery.treatments.fcpxml.chapter_markers, 2);
+  assert.equal((await json(join(f.w.outputPath, "chapters.json"))).chapters[1].title, title);
+  assert.ok((await readFile(delivery.fcpxml_path, "utf8")).includes(title));
+  assert.match(await readFile(f.captions, "utf8"), /Welcome\./u);
+  const report = await json(f.review);
+  assert.ok(report.windows.every(w => w.overlays.length === 1 && w.overlays[0].chapter_index === 0));
+  assert.ok(!report.findings.some(finding => finding.kind === "overlay_overlap"));
+  assert.equal(delivery.render_review.passes, 1);
+  const original = await sha256(f.render);
+  await f.interrupt();
+  const resumed = await f.resume();
+  assert.equal(await sha256(f.render), original);
+  assert.equal(resumed.render_review.passes, 1);
+  const inventory = await json(join(f.w.outputPath, "delivery.json"));
+  assert.deepEqual(inventory.warnings, delivery.warnings);
+  assert.equal(inventory.warnings.filter(warning => /chapter card/iu.test(warning)).length, 1);
+  assert.ok(!JSON.stringify(inventory).includes(title));
+});
+
+test("overlap repair trims up to the next visible card across an omitted chapter", verifiedJobOptions, async t => {
+  const f = await fixture(t, [
+    { start_ms: 0, title: "First" }, { start_ms: 400, title: "W".repeat(100) }, { start_ms: 800, title: "Second" },
+  ]);
+  const delivery = await f.resume();
+  assert.deepEqual(delivery.render_review.repairs, ["trim_chapter_cards"]);
+  assert.deepEqual(delivery.treatments.preview.skipped_chapter_indices, [1]);
+  const { windows } = await json(f.review);
+  assert.deepEqual(windows.find(w => w.anchor === 15).overlays.map(c => [c.chapter_index, c.last]), [[0, 23]]);
+  assert.deepEqual(windows.find(w => w.anchor === 24).overlays.map(c => c.chapter_index), [2]);
+  assert.ok(!windows.some(w => w.anchor === 12));
+});
+
+test("a legacy preview with no saved layout gets reviewed without changing the picture", verifiedJobOptions, async t => {
+  const f = await fixture(t, [{ start_ms: 0, title: "First" }, { start_ms: 800, title: "Second" }]);
+  const blocker = join(f.validation, "render-frames");
+  await writeJson(blocker, {});
+  await assert.rejects(f.resume(), /render-frames/u);
+  const original = await sha256(f.render);
+  const job = await json(f.w.manifestPath);
+  delete job.delivery.treatments;
+  await writeJson(f.w.manifestPath, job);
+  await rm(blocker);
+  const delivery = await f.resume();
+  assert.equal(await sha256(f.render), original);
+  assert.deepEqual(delivery.render_review.repairs, []);
+  assert.ok((await json(f.review)).findings.some(flag => flag.kind === "overlay_overlap"));
+});
