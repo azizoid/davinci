@@ -48,9 +48,14 @@ for (const [width, height, rotated, title] of [
     const card = stdout.subarray(pixels * 2);
     assert.ok(card.some(value => value > 185), "title is missing");
     assert.ok(card.some(value => value < 90), "background is missing");
-    const outside = card.findIndex((value, i) => changed(value) && (
-      i % width < width * 0.05 || i % width >= width * 0.95 || i < pixels * 0.05 || i >= pixels * 0.95
-    ));
+    const marginX = Math.ceil(width * 0.05);
+    const marginY = Math.ceil(height * 0.05);
+    const outside = card.findIndex((value, i) => {
+      if (!changed(value)) return false;
+      const x = i % width;
+      const y = Math.floor(i / width);
+      return x < marginX || x >= width - marginX || y < marginY || y >= height - marginY;
+    });
     assert.equal(outside, -1, "card intrudes into the outer 5% of the picture");
   });
 }
