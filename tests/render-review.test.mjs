@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { run } from "../src/lib/runtime.mjs";
-import { reviewRender, reviewWindows, measureAudio, measureVideo, inspectWindow } from "../src/lib/render-review.mjs";
+import { meaningFindings, reviewRender, reviewWindows, measureAudio, measureVideo, inspectWindow } from "../src/lib/render-review.mjs";
 
 const plan = {
   timeline_timebase: "30000/1001",
@@ -53,6 +53,11 @@ test("preview chapter anchors include expected titles and overlapping cards", ()
   assert.deepEqual(card.overlays.map(o => o.title), ["First", "Second"]);
   const flags = inspectWindow({ ...card, audio: measureAudio(Buffer.alloc(2)), video: measureVideo(Buffer.alloc(4), 4) });
   assert.equal(flags[0].kind, "overlay_overlap");
+  const repaired = reviewWindows({ ...plan, chapters }, [], [], { preview: true, trimOverlaps: true });
+  assert.equal(repaired.find(w => w.anchor === 2).overlays[0].last, 9);
+  assert.deepEqual(repaired.find(w => w.anchor === 10).overlays.map(c => c.title), ["Second"]);
+  const tied = reviewWindows({ ...plan, chapters: [chapters[0], chapters[0]] }, [], [], { preview: true, trimOverlaps: true });
+  assert.equal(tied.find(w => w.anchor === 2).overlays.length, 2);
   assert.equal(flags[0].check_type, "deterministic");
   assert.ok(!reviewWindows({ ...plan, chapters }, [], []).some(w => w.anchor === 10));
 });
@@ -68,10 +73,27 @@ test("render evidence locates the actual transition at a fractional-rate join", 
     "-vf", "drawbox=color=white:t=fill:enable='gte(n,30)'", "-t", "2.002",
     "-c:v", "libx264", "-threads", "1", "-c:a", "aac", join(root, "final.mp4"),
   ]);
-  await reviewRender({ jobPath: root, outputPath: root }, { ...plan, plan_id: "clock" }, { words: [] });
+  const timeline = { ...plan, plan_id: "clock", segments: plan.segments.map((s, i) => ({
+    ...s, segment_id: "clip-" + i, decision_id: "keep", source_id: "camera",
+  })) };
+  await reviewRender({ jobPath: root, outputPath: root }, timeline, { words: [] }, {
+    pass: 2, cues: [{ number: "1", start_ms: 1002, end_ms: 1200 }], warning: "bad cue", cueIndex: 0,
+  });
   const report = JSON.parse(await readFile(join(root, "validation/render-review.json"), "utf8"));
   const cut = report.windows.find(w => w.cut);
   assert.equal(cut.output_frames[0] + cut.video.change_frame, 30);
+  assert.match(cut.frames[0].path, /^render-frames\/pass-2\//u);
+  const gap = report.findings.find(f => f.kind === "audio_gap" && f.window === 30);
+  assert.equal(gap.id, "audio_gap:30");
+  assert.equal(gap.plan_id, "clock");
+  assert.deepEqual(gap.output_frames, [15, 45]);
+  assert.deepEqual(gap.sources.map(s => s.source_frames), [[25, 40], [90, 105]]);
+  assert.deepEqual(gap.sources.map(s => s.segment_id), ["clip-0", "clip-1"]);
+  assert.ok(gap.sources.every(s => s.decision_id === "keep" && s.source_id === "camera" && !s.words));
+  assert.equal(gap.element.sample_rate, 48000);
+  assert.deepEqual(gap.element.output_samples, [24024, 72072]);
+  assert.equal(report.findings.find(f => f.kind === "caption_error").element.cue_index, 0);
+  assert.equal(report.findings.find(f => f.kind === "visual_discontinuity").element.change_frame, 30);
   assert.ok(cut.frames.some(f => f.output_frame === 29));
   assert.ok(cut.frames.some(f => f.output_frame === 30));
   assert.ok(report.findings.some(f => f.window === 30 && f.kind === "visual_discontinuity"));
@@ -161,4 +183,15 @@ test("a removed word at the exact fractional cut stays out of retained source ev
     { id: "incoming", start_s: 2.002, end_s: 2.2 },
   ], []);
   assert.deepEqual(cut.sources.map(source => source.words.map(w => w.id)), [["outgoing"], ["incoming"]]);
+});
+
+test("draft findings identify the protected edit and source without a render", () => {
+  const timeline = { plan_id: "draft", segments: [{ ...plan.segments[0], segment_id: "s1", decision_id: "keep", source_id: "original" }] };
+  const [finding] = meaningFindings(timeline, { video: { fps: 30, frames: 50 } },
+    [{ start_ms: 500, end_ms: 600, reason: "unclear" }], "draft.fcpxml");
+  assert.equal(finding.plan_id, "draft");
+  assert.equal(finding.decision_id, "keep");
+  assert.equal(finding.source_id, "original");
+  assert.deepEqual(finding.output_frames, [5, 8]);
+  assert.equal(finding.element.type, "editorial_range");
 });

@@ -43,7 +43,7 @@ export async function discoverMusicTrack(workspacePath, explicitPath) {
   return tracks[0] || null;
 }
 
-export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, projectAssetsPath, musicPath, alignment }) {
+export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, projectAssetsPath, musicPath, alignment, trimOverlaps = false }) {
   const segments = plan.segments;
   if (!segments.length) throw new Error("Cannot render a timeline without kept segments.");
 
@@ -58,7 +58,7 @@ export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, pr
   const aspect = probe.video.sample_aspect_ratio;
   const ratio = /^[1-9]\d*:[1-9]\d*$/u.test(aspect) ? aspect.split(":") : ["1", "1"];
   if (Math.abs(probe.video.rotation % 180) === 90) ratio.reverse();
-  const chapterFiles = await writeChapterTitleFiles(plan.chapters || [], projectAssetsPath);
+  const chapterFiles = await writeChapterTitleFiles(previewCards(plan, trimOverlaps), projectAssetsPath);
   const dialogue = alignedAudioFilter(alignment, RENDER_SAMPLE_RATE);
   filterParts.push(
     `[0:${alignment.audio_stream_index}]${voiceFilter(dialogue)},` +
@@ -81,8 +81,8 @@ export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, pr
     }
     for (const chapterFile of chapterFiles.filter((chapter) => chapter.segment_index === index)) {
       const escapedTextPath = escapeFilterPath(chapterFile.path);
-      const [start, end] = chapterBounds(segment, framesPerSecond, chapterFile.segment_offset_seconds);
-      const titleEnable = `between(t,${start},${end})`;
+      const offset = segment.timeline_start_frame;
+      const titleEnable = `between(n,${chapterFile.first - offset},${chapterFile.last - offset})`;
       videoFilters.push(
         `drawbox=x=0:y=h-190:w=iw:h=150:color=black@0.58:t=fill:enable='${titleEnable}'`,
         `drawtext=fontfile=${FONT_PATH}:textfile=${escapedTextPath}:fontcolor=white:fontsize=44:box=0:x=(w-text_w)/2:y=h-135:enable='${titleEnable}'`,
@@ -130,27 +130,44 @@ export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, pr
   } };
 }
 
-async function writeChapterTitleFiles(chapters, projectAssetsPath) {
+async function writeChapterTitleFiles(cards, projectAssetsPath) {
   const titleFiles = [];
-  for (const [index, chapter] of chapters.entries()) {
-    const segmentIndex = chapter.segment_index;
-    if (!Number.isInteger(segmentIndex)) continue;
-    const titlePath = join(projectAssetsPath, `chapter-${String(index + 1).padStart(2, "0")}.txt`);
-    await writeFile(titlePath, chapter.title.replaceAll(/\s+/gu, " ").trim(), "utf8");
-    titleFiles.push({
-      path: titlePath,
-      segment_index: segmentIndex,
-      segment_offset_seconds: chapter.segment_offset_seconds ?? 0,
-    });
+  for (const card of cards) {
+    const path = join(projectAssetsPath, `chapter-${String(card.chapter_index + 1).padStart(2, "0")}.txt`);
+    await writeFile(path, card.title.replaceAll(/\s+/gu, " ").trim(), "utf8");
+    titleFiles.push({ ...card, path });
   }
   return titleFiles;
 }
 
-// FFmpeg between() includes both endpoints on the segment clock.
-export function chapterBounds(segment, fps, start = 0) {
-  const duration = (segment.source_end_frame - segment.source_start_frame) / fps;
-  const end = start + Math.min(4, Math.max(0.5, duration - start));
-  return [Number(start.toFixed(2)), Number(end.toFixed(2))];
+// Review and FFmpeg use the same inclusive frame bounds. A repair can only
+// shorten the outgoing title. Tied starts cannot be fixed without dropping one.
+export function previewCards(plan, trimOverlaps = false) {
+  const fps = parseRational(plan.timeline_timebase);
+  const cards = [];
+  for (const [index, chapter] of (plan.chapters || []).entries()) {
+    const segment = plan.segments[chapter.segment_index];
+    if (!segment) continue;
+    const start = chapter.segment_offset_seconds ?? 0;
+    const length = segment.source_end_frame - segment.source_start_frame;
+    const end = start + Math.min(4, Math.max(0.5, length / fps - start));
+    const offset = segment.timeline_start_frame;
+    const first = offset + Math.ceil(Number(start.toFixed(2)) * fps - 1e-7);
+    const last = offset + Math.min(length - 1, Math.floor(Number(end.toFixed(2)) * fps + 1e-7));
+    if (first <= last) cards.push({
+      chapter_index: index, segment_index: chapter.segment_index, title: chapter.title, first, last,
+    });
+  }
+  cards.sort((a, b) => a.first - b.first);
+  if (trimOverlaps) {
+    for (const [index, card] of cards.entries()) {
+      const next = cards[index + 1];
+      if (next && next.first > card.first && next.segment_index === card.segment_index) {
+        card.last = Math.min(card.last, next.first - 1);
+      }
+    }
+  }
+  return cards;
 }
 
 function escapeFilterPath(path) {
