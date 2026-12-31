@@ -11,12 +11,12 @@ import { jobWorkspace } from "../src/lib/workspace.mjs";
 const hasMediaTools = ["ffmpeg", "ffprobe"].every((tool) => spawnSync(tool, ["-version"]).status === 0);
 export const verifiedJobOptions = { skip: hasMediaTools ? false : "requires FFmpeg and ffprobe", timeout: 60_000 };
 
-export async function makeVerifiedJob(t, { project, words, rate, frames, duration, captions }) {
+export async function makeVerifiedJob(t, { project, words, rate, frames, duration, captions, size = "160x90" }) {
   const root = await mkdtemp(join(tmpdir(), "davinchi-verified-job-"));
   t.after(() => rm(root, { recursive: true, force: true }));
   const input = join(root, "fixture.mov");
   await run("ffmpeg", [
-    "-v", "error", "-f", "lavfi", "-i", `color=size=160x90:rate=${rate}`,
+    "-v", "error", "-f", "lavfi", "-i", `color=size=${size}:rate=${rate}`,
     "-f", "lavfi", "-i", "anullsrc=channel_layout=mono:sample_rate=48000",
     "-t", String(duration), "-frames:v", String(frames),
     "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "pcm_s16le", input,

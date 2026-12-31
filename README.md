@@ -255,7 +255,10 @@ projects/your-video/
     |-- plan/editorial-plan.json
     |-- validation/qc-report.json
     |-- validation/render-review.json # requested renders only
-    |-- validation/render-frames/     # private JPEG samples
+    |-- validation/render-review-N.json # snapshot for pass N
+    |-- validation/render-frames/pass-N/ # private JPEG samples
+    |-- validation/repair-history.json # bounded review and correction log
+    |-- validation/repairs/           # staged changes and preview backups
     `-- resolve/
 ```
 
@@ -263,11 +266,22 @@ The `.work/` directory contains private analysis, plans, and Resolve execution a
 
 ### Reviewing a requested render
 
-After checking a requested preview or Resolve bridge render, the editor samples the actual MP4 at every join, the beginning, quarter points, middle and end. Preview chapter starts are included too. Each window extends up to half a second on either side. An interrupted publication repeats this check on resume. Timeline-only jobs and dry runs skip it.
+After checking a requested preview or Resolve bridge render, the editor samples the actual MP4 at every join, the beginning, quarter points, middle and end. Preview chapter starts are included too. Each window extends up to half a second on either side. On resume the editor verifies the outputs and can reuse a matching completed review. Timeline-only jobs and dry runs skip it.
 
 Open the private `validation/render-review.json` beside `qc-report.json`. Match a finding’s `window` to an `anchor` in `windows` to see the JPEGs, audio measurements, SRT cues, source words and segment IDs. Frame intervals start at zero and exclude the end frame. Frame paths are relative to the validation directory. An invalid sidecar without a usable cue time is flagged for the whole timeline.
 
-A warning calls for inspection. Hard cuts and intentional pauses can trigger flags. The checks do not read text from pixels or confirm an edit’s meaning. Compare the frames and captions, then play the flagged passage. Findings are advisory and never trigger automatic repairs. If evidence collection fails, publication stops. Meaning uncertainty still stops before rendering and maps to the private draft in `review-draft/review.json`.
+A warning calls for inspection. Hard cuts and intentional pauses can trigger flags. The checks do not read text from pixels or confirm an edit’s meaning. Compare the frames and captions, then play the flagged passage. If evidence collection fails, publication stops. Meaning uncertainty still stops before rendering and maps to the private draft in `review-draft/review.json`.
+
+### Automatic corrections and recovery
+
+The first inspection counts toward a **three-pass limit per job**. Each correction requires a follow-up inspection. The third pass never changes the output. The editor stops early when no safe action remains.
+
+- If a requested caption file is missing, the editor can restore it from the saved words and edit plan. It leaves existing files alone, including invalid or manually edited ones.
+- If chapter cards overlap in an unchanged FFmpeg preview, the editor can shorten the earlier card to end just before the next one. It verifies the replacement and saves the original. This requires another local encode and space for both files. Previews with external music, unknown ownership or simultaneous title starts stay unchanged. No correction requests another Resolve render.
+
+Open the job’s private `validation/repair-history.json` for the pass numbers, evidence paths, repeated findings and unresolved IDs. Each numbered report links the affected segment, source and output frames to the picture, audio samples, title or caption. A failed inspection consumes a pass. Resume keeps the same budget. If the outputs have changed after three passes, inspect the saved evidence and use a new revision for further work.
+
+To compare or reverse a title correction, use the saved `repairs/<pass>/original.mp4` under `validation/`. Check its SHA-256 against that pass’s `inputs.media` and keep the two versions separate. To undo a subtitle restoration, set the restored SRT aside only if its checksum still matches `repair.after_sha256`. Keep the job’s files and history together. Changing a published output would invalidate its recorded review.
 
 For variable-frame-rate recordings, the editor makes a constant-frame-rate ProRes MOV and uses it for the timeline, captions, and preview. It uses the recording's nominal rate when it matches a standard edit rate, otherwise it uses 30 fps. The ProRes copy can take substantially more space than the original. Keep `media/<job-id>/edit.mov` alongside the original for as long as any published timeline references it. Constant-frame-rate recordings with a single audio track can be edited directly from the original.
 

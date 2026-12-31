@@ -409,7 +409,12 @@ test("Resolve bridge receives the same single-track file as FCPXML and renders o
           join(inputs.root, "projects", "source", "edits", jobId, "final.mp4"),
         ]);
         const validation = join(inputs.root, "projects", "source", ".work", jobId, "validation");
-        await writeFile(join(validation, "render-frames"), "interrupt the first review");
+        if (renders === 1) {
+          await writeFile(join(validation, "render-frames"), "interrupt the first review");
+        } else {
+          // Simulate a sidecar vanishing after planning while the bridge renders.
+          await rm(join(inputs.root, "projects", "source", "edits", jobId, "captions.srt"));
+        }
       }
       const items = ["video", "audio"].flatMap((track) => request.segments.map((segment) => {
         const duration = segment.source_end_frame - segment.source_start_frame;
@@ -447,6 +452,12 @@ test("Resolve bridge receives the same single-track file as FCPXML and renders o
   const resumed = await currentJob(inputs.root, jobId);
   assert.equal(resumed.manifest.state, "delivered");
   assert.ok(resumed.manifest.delivery.render_review.windows > 0);
+
+  await edit(inputs, [...args, "--render-final", "--captions"]);
+  const changed = await currentJob(inputs.root, request.plan_id);
+  assert.deepEqual(changed.manifest.delivery.render_review.repairs, ["restore_captions"]);
+  assert.match(await readFile(join(project, "edits", request.plan_id, "captions.srt"), "utf8"), /-->/u);
+  assert.equal(renders, 2);
 });
 
 test("keeps all rounded fractional-rate frames when remuxing dialogue", { skip: !mediaAvailable }, async (t) => {

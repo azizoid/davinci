@@ -55,6 +55,16 @@ The private report links each finding to a window by output frame number. Each s
 - Treat these thresholds as heuristics with nominal confidence 0.5. Sidecar validation failures and scheduled preview card overlaps are deterministic checks with confidence 1. Visual legibility and actual overlay placement require human review. No external model receives samples.
 - Private draft findings carry the planner’s reason and mapped source and output frames. Editorial confidence is unknown. The draft timeline is the evidence until uncertainty is resolved.
 
+## Phase 5 — Bounded review and repair
+
+The [repair controller](../../src/lib/repair.mjs) runs only after a requested render has passed technical verification. It shares the active job lock and saved delivery checkpoint with resume. The journal binds the job to its plan and transcript. Numbered reports and JPEG paths keep earlier evidence readable. The first review of an unfinished Phase 4 job retains its previous report as `render-review-legacy.json`.
+
+Each finding identifies a plan, segment and decision where available. Its half-open output interval maps to one or more source spans. Audio findings include absolute 48 kHz sample intervals, picture findings identify the change frame, and title overlaps identify their chapter indices. Caption findings carry a cue index or the output frame of the first missing word when known. Draft meaning findings remain private and cannot enter automatic repair.
+
+There are at most three inspection slots, including interrupted attempts. Passes one and two can each stage one correction. Each correction type can run once. Verify an absent requested SRT before exclusive installation, or shorten overlapping generated preview cards without moving their starts. Preview replacement requires matching plan and render hashes, a verified candidate and a checked backup. Native timelines, audio, dialogue choices and manually changed files remain outside automatic correction.
+
+A retry compares input fingerprints with the last pass and reconciles an interrupted installation using the candidate checksum. Matching reports can be reused. Changed inputs need a remaining inspection slot. Unresolved findings stay visible in the final report, journal and delivery warnings. Failed technical checks continue to block publication. The journal and pass evidence are private and separate from the public inventory.
+
 ## Phases
 
 | Phase | Scope | GitHub issue |

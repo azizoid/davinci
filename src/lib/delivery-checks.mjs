@@ -165,8 +165,8 @@ function srtTimeMs(timestamp) {
   return ((hours * 60 + minutes) * 60 + seconds) * 1000 + millis;
 }
 
-export async function readCaptionCues(srtPath) {
-  const content = (await readFile(srtPath, "utf8")).replaceAll("\r\n", "\n").trim();
+export function parseCaptionCues(text) {
+  const content = text.replaceAll("\r\n", "\n").trim();
   const cues = content ? content.split(/\n(?:[ \t]*\n)+/u) : [];
   return cues.map(cue => {
     const [number, timing, ...lines] = cue.split("\n");
@@ -176,7 +176,7 @@ export async function readCaptionCues(srtPath) {
 }
 
 export async function verifyCaptions(srtPath, transcript, editPlan, probe) {
-  return verifyCaptionCues(await readCaptionCues(srtPath), transcript, editPlan, probe);
+  return verifyCaptionCues(parseCaptionCues(await readFile(srtPath, "utf8")), transcript, editPlan, probe);
 }
 
 export function verifyCaptionCues(cues, transcript, editPlan, probe) {

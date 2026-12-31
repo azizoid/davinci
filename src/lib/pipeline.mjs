@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import { alignedAudioFilter, ANALYSIS_SAMPLE_RATE, AUDIO_ANALYSIS_MANIFEST, createAudioAnalysisManifest, proveLegacyAudioMapping } from "./audio-alignment.mjs";
 import { measurePauseEvidence, writeAudioCutReviews } from "./audio-review.mjs";
-import { readCaptionCues, trackDeliveryChecks, verifyCaptionCues, verifyEditPlan, verifyFcpXml, verifyProjectExport, verifyRender, verifyResolveSnapshot, verifyReviewCoverage, verifySavedPauseProtection } from "./delivery-checks.mjs";
+import { parseCaptionCues, trackDeliveryChecks, verifyCaptionCues, verifyEditPlan, verifyFcpXml, verifyProjectExport, verifyRender, verifyResolveSnapshot, verifyReviewCoverage, verifySavedPauseProtection } from "./delivery-checks.mjs";
 import { DRT, dialogueFile, finishResolve, resolveVoice, verifyNative } from "./drt.mjs";
 import { buildCodexRequest, buildEditorialView, createEditorialPlan, finalizeEditorialPlan, validateRanges } from "./editor.mjs";
 import { editorialSettings } from "./editorial-providers.mjs";
@@ -13,7 +13,8 @@ import { prepareEditMedia } from "./edit-media.mjs";
 import { createFcpXml, FINAL_CUT_BUNDLE } from "./fcpxml.mjs";
 import { buildEditPlan, buildObservations, buildPauseCandidates, buildSrt, pictureDurationSeconds, upgradeEditPlan } from "./plan.mjs";
 import { extractAnalysisAudio, probeAudioAlignment, probeMedia, probeVideoTiming, selectDialogueTrack } from "./probe.mjs";
-import { meaningFindings, reviewRender } from "./render-review.mjs";
+import { meaningFindings } from "./render-review.mjs";
+import { previewIdentity, reviewAndRepair } from "./repair.mjs";
 import { discoverMusicTrack, renderFinalMedia } from "./render.mjs";
 import { createResolveRequest, executeResolve, resolveBridgeEndpoint } from "./resolve-client.mjs";
 import { ensureDir, fileExists, listFiles, redactProviderSecrets, sha256, slugify, writeJson, writeText } from "./runtime.mjs";
@@ -428,7 +429,7 @@ export async function runResume(root, options) {
       const timing = await checks.check("edit_plan", () => verifyEditPlan(editPlan, probe, sourceTiming, transcript));
       await checks.check("review_coverage", () => verifyReviewCoverage(editPlan, protectedPassages(editPlan, editorial), probe));
       await checks.check("pause_protection", () => verifySavedPauseProtection(editPlan, analysis, editorial, job.settings.pacing));
-      const captions = await checkCaptionExport(workspace, job, checks, transcript, editPlan, probe, false);
+      let captions = await checkCaptionExport(workspace, job, checks, transcript, editPlan, probe, false);
       const { outputPath } = workspace;
       const hostSourcePath = join(hostDataRoot(root), "projects", workspace.projectSlug, job.edit_media.path);
       const target = validateTarget(job.settings.export_target);
@@ -456,7 +457,7 @@ export async function runResume(root, options) {
       if (!job.settings.dry_run && job.settings.render_final) {
         const renderCheck = mode === "bridge" ? "resolve_render" : "preview_render";
         await checks.check(renderCheck, () => verifyRender(join(outputPath, "final.mp4"), timing));
-        await checkRenderedTimeline(workspace, checks, job.delivery, editPlan, transcript, captions, probe);
+        captions = await checkRenderedTimeline(workspace, checks, job, editPlan, analysis, captions, timing);
       }
       await checks.finish();
       await writeDelivery(workspace, job.delivery, captions, target);
@@ -578,7 +579,7 @@ async function deliver(root, workspace, job, analysis, editorialPlan, bridgeOver
 
   const outputPath = review ? join(workspace.jobPath, "review-draft") : workspace.outputPath;
   await writeJson(join(outputPath, "chapters.json"), { schema_version: "1.0", chapters: editPlan.chapters });
-  const captions = await checkCaptionExport({ outputPath }, job, checks, transcript, editPlan, probe, true);
+  let captions = await checkCaptionExport({ outputPath }, job, checks, transcript, editPlan, probe, true);
   const { resolveXml, bundleXml } = timelineFiles(outputPath, target);
   const xml = createFcpXml(editPlan, probe, { hostSourcePath, projectName: review ? `REVIEW DRAFT - ${job.job_id}` : identifiers.projectName });
   if (resolveXml) await writeText(resolveXml, xml);
@@ -668,6 +669,7 @@ async function deliver(root, workspace, job, analysis, editorialPlan, bridgeOver
       await checkpoint(workspace, job, "rendered");
       return verifyRender(renderPath, timing);
     });
+    job.preview_identity = await previewIdentity(workspace, editPlan);
     if (!delivery.drt_path) delivery.status = "preview_verified";
     delivery.render_path = join(hostOutputPath, "final.mp4");
   }
@@ -676,7 +678,7 @@ async function deliver(root, workspace, job, analysis, editorialPlan, bridgeOver
     // Resume revalidates the saved delivery instead of requesting another render.
     job.delivery = delivery;
     await checkpoint(workspace, job, "render_verified");
-    await checkRenderedTimeline(workspace, checks, delivery, editPlan, transcript, captions, probe);
+    captions = await checkRenderedTimeline(workspace, checks, job, editPlan, analysis, captions, timing);
   }
   await checks.finish();
   await writeDelivery(workspace, delivery, captions, target);
@@ -693,7 +695,13 @@ async function prepareResumeChecks(workspace, job) {
   if (render) {
     const review = join(validation, "render-review.json");
     if (job.delivery) delete job.delivery.render_review;
-    if (await fileExists(review)) await writeJson(review, { job_id: job.job_id, status: "pending" });
+    if (await fileExists(review)) {
+      const legacy = join(validation, "render-review-legacy.json");
+      if (!(await fileExists(join(validation, "repair-history.json"))) && !(await fileExists(legacy))) {
+        await copyFile(review, legacy);
+      }
+      await writeJson(review, { job_id: job.job_id, status: "pending" });
+    }
   }
   const reportPath = join(validation, "qc-report.json");
   const previous = await fileExists(reportPath) ? await readJson(reportPath) : null;
@@ -705,9 +713,17 @@ async function prepareResumeChecks(workspace, job) {
   return trackDeliveryChecks(reportPath, job.job_id, previous);
 }
 
-async function checkRenderedTimeline(workspace, checks, delivery, plan, transcript, captions, probe) {
-  delivery.render_review = await checks.check("render_review", () =>
-    reviewRender(workspace, plan, transcript, { ...captions, probe, preview: delivery.mode !== "bridge" }));
+async function checkRenderedTimeline(workspace, checks, job, plan, analysis, captions, timing) {
+  const { transcript, probe } = analysis;
+  job.delivery.render_review = await checks.check("render_review", async () => {
+    const result = await reviewAndRepair({
+      workspace, job, plan, analysis, captions, timing,
+      refreshCaptions: () => checkCaptionExport(workspace, job, checks, transcript, plan, probe, false),
+    });
+    captions = result.captions;
+    return result.summary;
+  });
+  return captions;
 }
 
 async function checkCaptionExport(workspace, job, checks, transcript, editPlan, probe, createIfMissing) {
@@ -715,14 +731,18 @@ async function checkCaptionExport(workspace, job, checks, transcript, editPlan, 
   if (job.settings.captions === false) return null;
   const path = join(workspace.outputPath, "captions.srt");
   let cues = [];
+  let fingerprint;
   const result = await checks.check("captions", async () => {
     if (createIfMissing && !(await fileExists(path))) {
       await writeText(path, buildSrt(transcript, editPlan, probe));
     }
-    cues = await readCaptionCues(path);
+    const bytes = await readFile(path);
+    fingerprint = createHash("sha256").update(bytes).digest("hex");
+    cues = parseCaptionCues(bytes.toString("utf8"));
     return verifyCaptionCues(cues, transcript, editPlan, probe);
   }, { optional: true });
   return {
+    fingerprint: fingerprint ?? (result.error?.code === "ENOENT" ? "missing" : "unavailable"),
     cues, warning: result.warning, cueIndex: result.error?.cueIndex,
     missingWordFrame: result.error?.missingWordFrame,
   };
@@ -742,7 +762,9 @@ async function writeDelivery(workspace, delivery, captions, target) {
   }
   if (delivery.render_review?.findings) {
     delivery.warnings ??= [];
-    delivery.warnings.push(`Review ${delivery.render_review.findings} possible issues in .work/${job_id}/validation/render-review.json.`);
+    const { findings, passes } = delivery.render_review;
+    const count = `${findings} unresolved finding${findings === 1 ? "" : "s"}`;
+    delivery.warnings.push(`Review ${count} after ${passes} pass${passes === 1 ? "" : "es"} in .work/${job_id}/validation/render-review.json.`);
   }
   if (delivery.drt_path) {
     outputs.push(DRT);
