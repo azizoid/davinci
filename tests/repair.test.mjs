@@ -82,6 +82,9 @@ test("restores a missing requested SRT, verifies it and cannot reset the three-p
   await f.resume();
   const [media, plan, srt] = await Promise.all([f.render, f.plan, f.captions].map(sha256));
   await f.interrupt();
+  const legacy = await json(f.w.manifestPath);
+  delete legacy.settings.captions; // Historical jobs requested captions by default.
+  await writeJson(f.w.manifestPath, legacy);
   await rm(f.captions);
   const result = await f.resume();
   assert.equal(await sha256(f.captions), srt);

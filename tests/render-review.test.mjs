@@ -195,3 +195,15 @@ test("draft findings identify the protected edit and source without a render", (
   assert.deepEqual(finding.output_frames, [5, 8]);
   assert.equal(finding.element.type, "editorial_range");
 });
+
+test("adjacent titles retain the final two frames of a 30 fps shot", () => {
+  const chapters = [28, 29].map(frame => ({
+    segment_index: 0, timeline_start_frame: frame, segment_offset_seconds: frame / 30, title: String(frame),
+  }));
+  const timeline = { ...plan, timeline_timebase: "30", chapters };
+  const windows = reviewWindows(timeline, [], [], { preview: true, trimOverlaps: true });
+  for (const chapter of chapters) {
+    const frame = chapter.timeline_start_frame;
+    assert.deepEqual(windows.find(w => w.anchor === frame)?.overlays.map(c => [c.first, c.last]), [[frame, frame]]);
+  }
+});

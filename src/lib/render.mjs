@@ -148,12 +148,11 @@ export function previewCards(plan, trimOverlaps = false) {
   for (const [index, chapter] of (plan.chapters || []).entries()) {
     const segment = plan.segments[chapter.segment_index];
     if (!segment) continue;
-    const start = chapter.segment_offset_seconds ?? 0;
-    const length = segment.source_end_frame - segment.source_start_frame;
-    const end = start + Math.min(4, Math.max(0.5, length / fps - start));
     const offset = segment.timeline_start_frame;
-    const first = offset + Math.ceil(Number(start.toFixed(2)) * fps - 1e-7);
-    const last = offset + Math.min(length - 1, Math.floor(Number(end.toFixed(2)) * fps + 1e-7));
+    const length = segment.source_end_frame - segment.source_start_frame;
+    // Keep the frame chosen by the planner. Legacy cards only recorded seconds.
+    const first = chapter.timeline_start_frame ?? offset + Math.round((chapter.segment_offset_seconds ?? 0) * fps);
+    const last = Math.min(offset + length - 1, first + Math.floor(4 * fps + 1e-7));
     if (first <= last) cards.push({
       chapter_index: index, segment_index: chapter.segment_index, title: chapter.title, first, last,
     });

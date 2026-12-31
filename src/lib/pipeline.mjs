@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import { alignedAudioFilter, ANALYSIS_SAMPLE_RATE, AUDIO_ANALYSIS_MANIFEST, createAudioAnalysisManifest, proveLegacyAudioMapping } from "./audio-alignment.mjs";
 import { measurePauseEvidence, writeAudioCutReviews } from "./audio-review.mjs";
-import { readCaptionCues, trackDeliveryChecks, verifyCaptionCues, verifyEditPlan, verifyFcpXml, verifyProjectExport, verifyRender, verifyResolveSnapshot, verifyReviewCoverage, verifySavedPauseProtection } from "./delivery-checks.mjs";
+import { parseCaptionCues, trackDeliveryChecks, verifyCaptionCues, verifyEditPlan, verifyFcpXml, verifyProjectExport, verifyRender, verifyResolveSnapshot, verifyReviewCoverage, verifySavedPauseProtection } from "./delivery-checks.mjs";
 import { DRT, dialogueFile, finishResolve, resolveVoice, verifyNative } from "./drt.mjs";
 import { buildCodexRequest, buildEditorialView, createEditorialPlan, finalizeEditorialPlan, validateRanges } from "./editor.mjs";
 import { editorialSettings } from "./editorial-providers.mjs";
@@ -731,14 +731,18 @@ async function checkCaptionExport(workspace, job, checks, transcript, editPlan, 
   if (job.settings.captions === false) return null;
   const path = join(workspace.outputPath, "captions.srt");
   let cues = [];
+  let fingerprint;
   const result = await checks.check("captions", async () => {
     if (createIfMissing && !(await fileExists(path))) {
       await writeText(path, buildSrt(transcript, editPlan, probe));
     }
-    cues = await readCaptionCues(path);
+    const bytes = await readFile(path);
+    fingerprint = createHash("sha256").update(bytes).digest("hex");
+    cues = parseCaptionCues(bytes.toString("utf8"));
     return verifyCaptionCues(cues, transcript, editPlan, probe);
   }, { optional: true });
   return {
+    fingerprint: fingerprint ?? (result.error?.code === "ENOENT" ? "missing" : "unavailable"),
     cues, warning: result.warning, cueIndex: result.error?.cueIndex,
     missingWordFrame: result.error?.missingWordFrame,
   };

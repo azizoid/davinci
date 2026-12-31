@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { constants } from "node:fs";
-import { copyFile, link, lstat, readFile, readdir, rename, rm } from "node:fs/promises";
+import { copyFile, link, stat, readFile, readdir, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 
@@ -21,7 +21,7 @@ function digest(value) {
 
 async function captionFingerprint(path) {
   try {
-    if (!(await lstat(path)).isFile()) return "unavailable";
+    if (!(await stat(path)).isFile()) return "unavailable";
     return await sha256(path);
   } catch (error) {
     // Optional sidecars can be missing or unreadable. Only absence permits creation.
@@ -61,7 +61,7 @@ function correction(context, report, history, inputs) {
   const { job, plan } = context;
   const attempted = type => history.passes.some(p => p.repair?.type === type);
   const flagged = kind => report.findings.some(f => f.kind === kind && f.check_type === "deterministic");
-  if (flagged("caption_error") && job.settings.captions === true && inputs.captions === "missing" && !attempted(RESTORE)) {
+  if (flagged("caption_error") && job.settings.captions !== false && inputs.captions === "missing" && !attempted(RESTORE)) {
     return RESTORE;
   }
   if (flagged("overlay_overlap") && !attempted(TRIM) && job.settings.resolve_mode !== "bridge"
@@ -217,14 +217,23 @@ export async function reviewAndRepair({ workspace, job, plan, analysis, timing, 
     media: await sha256(mediaPath),
     captions: captions ? await captionFingerprint(captionPath) : "disabled",
   };
+  // The sidecar may have changed while Resolve or the preview renderer ran.
+  // Never associate a cached report with cues validated from different bytes.
+  if (captions && captions.fingerprint !== inputs.captions) context.captions = await refreshCaptions();
   await recover(history, inputs, save);
   // One verification slot is always reserved after a correction. The persisted
   // count applies across process restarts as well as within this invocation.
   for (let step = 0; step < MAX_PASSES; step++) {
+    if (context.captions && context.captions.fingerprint !== inputs.captions) {
+      throw new Error("Captions changed during validation. Resume with stable outputs.");
+    }
     let pass = history.passes.at(-1);
     let report;
     if (pass?.status === "reviewed" && isDeepStrictEqual(pass.inputs, inputs)) {
       report = await restoreReport(validation, pass);
+      if (captions && await captionFingerprint(captionPath) !== inputs.captions) {
+        throw new Error("Captions changed during review. Resume with stable outputs.");
+      }
     } else {
       if (history.passes.length >= MAX_PASSES) {
         throw new Error("Three review passes exhausted. Inspect validation/repair-history.json and use replan for a new revision.");
@@ -237,7 +246,7 @@ export async function reviewAndRepair({ workspace, job, plan, analysis, timing, 
     if (type && await applyCorrection(context, pass, type, save)) {
       if (type === RESTORE) {
         context.captions = await refreshCaptions();
-        inputs.captions = await captionFingerprint(captionPath);
+        inputs.captions = pass.repair.after_sha256;
       } else {
         inputs.media = pass.repair.after_sha256;
       }
