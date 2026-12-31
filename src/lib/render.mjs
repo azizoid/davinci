@@ -81,10 +81,8 @@ export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, pr
     }
     for (const chapterFile of chapterFiles.filter((chapter) => chapter.segment_index === index)) {
       const escapedTextPath = escapeFilterPath(chapterFile.path);
-      const titleStart = chapterFile.segment_offset_seconds;
-      const titleDuration = Math.min(4, Math.max(0.5, endSecondsFromFrames(segment, framesPerSecond) - titleStart));
-      const titleEnd = titleStart + titleDuration;
-      const titleEnable = `between(t,${titleStart.toFixed(2)},${titleEnd.toFixed(2)})`;
+      const [start, end] = chapterBounds(segment, framesPerSecond, chapterFile.segment_offset_seconds);
+      const titleEnable = `between(t,${start},${end})`;
       videoFilters.push(
         `drawbox=x=0:y=h-190:w=iw:h=150:color=black@0.58:t=fill:enable='${titleEnable}'`,
         `drawtext=fontfile=${FONT_PATH}:textfile=${escapedTextPath}:fontcolor=white:fontsize=44:box=0:x=(w-text_w)/2:y=h-135:enable='${titleEnable}'`,
@@ -148,8 +146,11 @@ async function writeChapterTitleFiles(chapters, projectAssetsPath) {
   return titleFiles;
 }
 
-function endSecondsFromFrames(segment, framesPerSecond) {
-  return (segment.source_end_frame - segment.source_start_frame) / framesPerSecond;
+// FFmpeg between() includes both endpoints on the segment clock.
+export function chapterBounds(segment, fps, start = 0) {
+  const duration = (segment.source_end_frame - segment.source_start_frame) / fps;
+  const end = start + Math.min(4, Math.max(0.5, duration - start));
+  return [Number(start.toFixed(2)), Number(end.toFixed(2))];
 }
 
 function escapeFilterPath(path) {

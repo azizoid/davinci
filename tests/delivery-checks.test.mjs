@@ -423,11 +423,20 @@ test("rechecks saved output artifacts before publishing an unfinished recorded d
         await writeFile(join(resolvePath, `AI Edit - ${workspace.jobId}.drp`), "project export fixture");
       }
 
+      const review = join(workspace.jobPath, "validation/render-review.json");
+      if (renderFinal) {
+        await writeJson(review, { status: "no_flags" });
+        await writeJson(join(workspace.jobPath, "validation/qc-report.json"), {
+          job_id: job.job_id, status: "passed", checks: [{ name: "render_review", status: "passed" }],
+        });
+      }
       await assert.rejects(resume(), file);
+      if (renderFinal) assert.equal(JSON.parse(await readFile(review, "utf8")).status, "pending");
       const report = JSON.parse(await readFile(join(workspace.jobPath, "validation", "qc-report.json"), "utf8"));
       assert.equal(report.status, "failed");
       assert.equal(report.checks.find(({ name }) => name === "captions")?.status, "passed");
       assert.equal(report.checks.find(({ name }) => name === check)?.status, "failed");
+      if (renderFinal) assert.ok(!report.checks.some(c => c.name === "render_review"));
       await assert.rejects(readFile(join(workspace.projectPath, "project.json")), { code: "ENOENT" });
     });
   }

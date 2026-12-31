@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+import { chapterBounds } from "./render.mjs";
 import { sourceRangeToFrames } from "./plan.mjs";
 import { parseRational, run, writeJson, writeText } from "./runtime.mjs";
 
@@ -18,9 +19,17 @@ export function reviewWindows(plan, words, cues, extraAnchors = [], preview = fa
   const fps = parseRational(plan.timeline_timebase);
   const total = timelineEnd(plan.segments.at(-1));
   const cuts = new Set(plan.segments.slice(1).map(s => s.timeline_start_frame));
-  const cards = preview ? (plan.chapters || []).filter(c => plan.segments[c.segment_index]) : [];
+  const cards = [];
+  for (const chapter of preview ? plan.chapters || [] : []) {
+    const segment = plan.segments[chapter.segment_index];
+    if (!segment) continue;
+    const [start, end] = chapterBounds(segment, fps, chapter.segment_offset_seconds);
+    const first = segment.timeline_start_frame + Math.ceil(start * fps - 1e-7);
+    const last = Math.min(timelineEnd(segment) - 1, segment.timeline_start_frame + Math.floor(end * fps + 1e-7));
+    if (first <= last) cards.push({ title: chapter.title, first, last });
+  }
   const anchors = new Set([...cuts, 0, Math.floor(total / 4), Math.floor(total / 2),
-    Math.floor(3 * total / 4), total - 1, ...extraAnchors, ...cards.map(c => c.timeline_start_frame).filter(n => n >= 0 && n < total)]);
+    Math.floor(3 * total / 4), total - 1, ...extraAnchors, ...cards.map(c => c.first)]);
   const radius = Math.ceil(fps / 2);
   return [...anchors].map(anchor => {
     const start = Math.max(0, anchor - radius);
@@ -39,10 +48,7 @@ export function reviewWindows(plan, words, cues, extraAnchors = [], preview = fa
       });
     }
     const captions = cues.filter(c => c.end_ms * fps > start * 1000 && c.start_ms * fps < end * 1000);
-    // Preview cards share a fixed position and end at four seconds or the shot boundary.
-    const overlays = cards.filter(c => c.timeline_start_frame <= anchor
-      && anchor < timelineEnd(plan.segments[c.segment_index])
-      && anchor - c.timeline_start_frame < 4 * fps);
+    const overlays = cards.filter(c => c.first <= anchor && anchor <= c.last);
     return { anchor, cut: cuts.has(anchor), output_frames: [start, end], sources, captions, overlays };
   });
 }
@@ -106,7 +112,7 @@ export function inspectWindow({ anchor, audio, video, overlays = [] }) {
   function flag(kind) {
     findings.push({ kind, window: anchor, check_type: "heuristic", status: "needs_review", confidence: 0.5 });
   }
-  if (overlays.length > 1 && overlays.some(c => c.timeline_start_frame === anchor)) {
+  if (overlays.length > 1 && overlays.some(c => c.first === anchor)) {
     findings.push({ kind: "overlay_overlap", window: anchor, check_type: "deterministic", status: "needs_review", confidence: 1 });
   }
   if (video.max_luma_delta >= 0.3) flag("visual_discontinuity");
@@ -131,6 +137,7 @@ async function collectWindow(path, directory, window, rate) {
     window.audio = measureAudio(await readFile(join(temp, "audio.raw")));
     window.video = measureVideo(stdout);
     const pivot = window.anchor - start;
+    if (pivot >= window.video.count) throw new Error(`Missing rendered frame at review anchor ${window.anchor}.`);
     const change = window.video.change_frame;
     const indices = new Set([0, pivot - 1, pivot, change - 1, change, window.video.count - 1]);
     window.frames = [];

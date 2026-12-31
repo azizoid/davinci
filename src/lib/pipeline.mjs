@@ -380,6 +380,21 @@ export async function runResume(root, options) {
       ? await verifyJobEditMedia(workspace, job.source, job.edit_media, { sourceVerified: true }) : null;
     job.settings ??= { resolve_mode: "fcpxml", render_final: false, dry_run: false };
     if (job.delivery && ["delivered", "dry_run_complete"].includes(job.state)) return job.delivery;
+    if (job.settings.render_final && !job.settings.dry_run) {
+      const validation = join(workspace.jobPath, "validation");
+      const review = join(validation, "render-review.json");
+      if (await fileExists(review)) await writeJson(review, { job_id: job.job_id, status: "pending" });
+      if (job.delivery) delete job.delivery.render_review;
+      const qc = join(validation, "qc-report.json");
+      if (await fileExists(qc)) {
+        const previous = await readJson(qc);
+        if (previous.job_id === job.job_id && Array.isArray(previous.checks)) {
+          previous.status = "pending";
+          previous.checks = previous.checks.filter(c => c.name !== "render_review");
+          await writeJson(qc, previous);
+        }
+      }
+    }
     // Before target selection, jobs always included Resolve. Retain any recorded bundle.
     job.settings.export_target ??= job.delivery?.final_cut_pro_path ? "both" : "resolve";
     const editorialPath = join(workspace.planPath, "editorial-plan.json");
@@ -719,10 +734,14 @@ async function writeDelivery(workspace, delivery, captions, target) {
   if (resolveXml) outputs.push(RESOLVE_TIMELINE);
   if (bundleXml) outputs.push(FINAL_CUT_BUNDLE);
   if (captions?.warning) {
-    delivery.warnings = [`Caption export skipped: ${captions.warning}`];
+    delivery.warnings = ["Caption export skipped. See the private validation/qc-report.json for details."];
   } else {
     delete delivery.warnings;
     if (captions) outputs.push("captions.srt");
+  }
+  if (delivery.render_review?.findings) {
+    delivery.warnings ??= [];
+    delivery.warnings.push(`Review ${delivery.render_review.findings} possible issues in .work/${job_id}/validation/render-review.json.`);
   }
   if (delivery.drt_path) {
     outputs.push(DRT);

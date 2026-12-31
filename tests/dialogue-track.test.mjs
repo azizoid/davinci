@@ -200,7 +200,7 @@ test("selects only the requested timeline and keeps that choice through resume a
   const configured = { PROJECT_ROOT: root, EXPORT_TARGET: undefined, RESOLVE_MODE: undefined };
   const command = (args, target) => run(process.execPath, [cli, ...args],
     { env: { ...env, DAVINCHI_DATA_DIR: root, EXPORT_TARGET: target } });
-  async function checkExport({ stdout }, target) {
+  async function checkExport({ stdout, stderr }, target) {
     const jobId = stdout.match(/\[([^\]]+)\] delivery status/u)[1];
     const { manifest, work, project } = await currentJob(root, jobId);
     const output = join(project, "edits", jobId);
@@ -218,6 +218,9 @@ test("selects only the requested timeline and keeps that choice through resume a
       assert.equal(report.manual_checks[0].kind, "overlay");
       assert.ok(!inventory.outputs.includes("render-review.json"));
       if (manifest.delivery.warnings?.some(message => message.includes("Caption export skipped"))) {
+        assert.match(stderr, /render-review.json/u);
+        assert.match(stderr, /Caption export skipped/u);
+        assert.doesNotMatch(JSON.stringify(inventory.warnings), /Today|wrong/u);
         const error = report.findings.find(f => f.kind === "caption_error");
         assert.ok(report.windows.some(w => w.anchor === error.window));
       } else {

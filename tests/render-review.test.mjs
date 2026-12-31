@@ -45,8 +45,8 @@ test("measurements flag a hard transition, pop and silence as uncertain, and tol
 
 test("preview chapter anchors include expected titles and overlapping cards", () => {
   const chapters = [
-    { segment_index: 0, timeline_start_frame: 2, title: "First" },
-    { segment_index: 0, timeline_start_frame: 10, title: "Second" },
+    { segment_index: 0, timeline_start_frame: 2, segment_offset_seconds: 0.06, title: "First" },
+    { segment_index: 0, timeline_start_frame: 10, segment_offset_seconds: 0.33, title: "Second" },
   ];
   const windows = reviewWindows({ ...plan, chapters }, [], [], [], true);
   const card = windows.find(w => w.anchor === 10);
@@ -77,4 +77,27 @@ test("render evidence locates the actual transition at a fractional-rate join", 
   assert.ok(report.findings.some(f => f.window === 30 && f.kind === "visual_discontinuity"));
   assert.ok(report.findings.some(f => f.window === 30 && f.kind === "audio_gap"));
   assert.ok(report.windows.some(w => w.frames.some(f => f.output_frame === 59)));
+  const longer = { ...plan, segments: [plan.segments[0], { ...plan.segments[1], source_end_frame: 121 }] };
+  await assert.rejects(reviewRender({ jobPath: root, outputPath: root }, longer, { words: [] }, []), /anchor 60/u);
+});
+
+test("inclusive card end at four seconds shares one frame with the next title", () => {
+  const chapters = [0, 120].map(frame => ({ timeline_start_frame: frame, segment_index: 0, segment_offset_seconds: frame / 30 }));
+  const long = { timeline_timebase: "30", chapters, segments: [{ ...plan.segments[0], source_end_frame: 200 }] };
+  const windows = reviewWindows(long, [], [], [], true);
+  assert.equal(windows.find(w => w.anchor === 120).overlays.length, 2);
+});
+
+test("one frame render supplies a single evidence image", { skip: spawnSync("ffmpeg", ["-version"]).status !== 0 }, async t => {
+  const root = await mkdtemp(join(tmpdir(), "review-frame-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await run("ffmpeg", [
+    "-v", "error", "-f", "lavfi", "-i", "color=size=160x90:rate=30",
+    "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", "0.033333",
+    "-c:v", "libx264", "-threads", "1", "-c:a", "aac", join(root, "final.mp4"),
+  ]);
+  const tiny = { timeline_timebase: "30", segments: [{ ...plan.segments[0], source_end_frame: 11 }] };
+  await reviewRender({ jobPath: root, outputPath: root }, tiny, { words: [] }, []);
+  const report = JSON.parse(await readFile(join(root, "validation/render-review.json"), "utf8"));
+  assert.deepEqual(report.windows.map(w => w.frames.length), [1]);
 });
