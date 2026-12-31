@@ -382,12 +382,13 @@ test("copies the selected stream timing when MOV requires a video encoder", { sk
   assert.ok(Math.abs(prepared.audio.duration_s - original.audio.duration_s) <= 0.002);
 });
 
-test("Resolve bridge receives the same single-track file as FCPXML", { skip: !mediaAvailable }, async (t) => {
+test("Resolve bridge receives the same single-track file as FCPXML and renders once across a review retry", { skip: !mediaAvailable }, async (t) => {
   const inputs = await fixture(t);
   const tokenPath = join(inputs.root, ".work");
   await mkdir(tokenPath);
   await writeFile(join(tokenPath, "resolve-bridge.token"), "offline-fixture");
   let request;
+  let renders = 0;
   const server = createServer(async (req, res) => {
     try {
       const body = [];
@@ -397,6 +398,19 @@ test("Resolve bridge receives the same single-track file as FCPXML", { skip: !me
       const jobId = request.plan_id;
       const exportFile = join(inputs.root, "projects", "source", "edits", jobId, "resolve", basename(exportPath));
       await writeFile(exportFile, "fixture export");
+      if (request.target.render_path) {
+        renders++;
+        const last = request.segments.at(-1);
+        const frames = last.timeline_start_frame + last.source_end_frame - last.source_start_frame;
+        await run("ffmpeg", [
+          "-v", "error", "-f", "lavfi", "-i", "color=size=160x90:rate=30",
+          "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono", "-t", String(frames / 30),
+          "-c:v", "libx264", "-threads", "1", "-c:a", "aac",
+          join(inputs.root, "projects", "source", "edits", jobId, "final.mp4"),
+        ]);
+        const validation = join(inputs.root, "projects", "source", ".work", jobId, "validation");
+        await writeFile(join(validation, "render-frames"), "interrupt the first review");
+      }
       const items = ["video", "audio"].flatMap((track) => request.segments.map((segment) => {
         const duration = segment.source_end_frame - segment.source_start_frame;
         return {
@@ -413,13 +427,26 @@ test("Resolve bridge receives the same single-track file as FCPXML", { skip: !me
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => server.close());
-  await edit(inputs, ["--resolve-mode", "bridge", "--resolve", `http://127.0.0.1:${server.address().port}`]);
+  const endpoint = `http://127.0.0.1:${server.address().port}`;
+  const args = ["--resolve-mode", "bridge", "--resolve", endpoint];
+  await edit(inputs, args);
   const { manifest, project } = await currentJob(inputs.root);
   const preparedPath = join(project, manifest.edit_media.path);
   const xml = await readFile(manifest.delivery.fcpxml_path, "utf8");
   assert.ok(xml.includes(pathToFileURL(preparedPath).href));
   assert.equal(request.target.source_path, `/workspace/projects/source/${manifest.edit_media.path}`);
   assert.equal(await tone(preparedPath), 950);
+
+  await assert.rejects(edit(inputs, [...args, "--render-final"]), /render-frames/u);
+  const jobId = request.plan_id;
+  const { work } = await currentJob(inputs.root, jobId);
+  await rm(join(work, "validation", "render-frames"));
+  await run(process.execPath, [cli, "resume", "--project", "source", "--job", jobId, "--resolve", endpoint],
+    { env: { ...env, DAVINCHI_DATA_DIR: inputs.root } });
+  assert.equal(renders, 1);
+  const resumed = await currentJob(inputs.root, jobId);
+  assert.equal(resumed.manifest.state, "delivered");
+  assert.ok(resumed.manifest.delivery.render_review.windows > 0);
 });
 
 test("keeps all rounded fractional-rate frames when remuxing dialogue", { skip: !mediaAvailable }, async (t) => {

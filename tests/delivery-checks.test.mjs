@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -440,4 +440,26 @@ test("rechecks saved output artifacts before publishing an unfinished recorded d
       await assert.rejects(readFile(join(workspace.projectPath, "project.json")), { code: "ENOENT" });
     });
   }
+});
+
+test("a failed first review resumes from the verified render without rewriting it", verifiedJobOptions, async t => {
+  const { workspace, resume } = await captionJob(t);
+  const job = JSON.parse(await readFile(workspace.manifestPath, "utf8"));
+  job.settings.render_final = true;
+  await writeJson(workspace.manifestPath, job);
+  const directory = join(workspace.jobPath, "validation");
+  await mkdir(directory, { recursive: true });
+  const blocker = join(directory, "render-frames");
+  await writeFile(blocker, "prevent evidence collection");
+  await assert.rejects(resume(), /render-frames/u);
+  const failed = JSON.parse(await readFile(workspace.manifestPath, "utf8"));
+  assert.equal(failed.last_successful_state, "render_verified");
+  assert.equal(failed.delivery?.status, "preview_verified");
+  await assert.rejects(readFile(join(workspace.projectPath, "project.json")), { code: "ENOENT" });
+  const render = join(workspace.outputPath, "final.mp4");
+  const before = await stat(render, { bigint: true });
+  await rm(blocker);
+  const result = await resume();
+  assert.ok(result.render_review.windows > 0);
+  assert.equal((await stat(render, { bigint: true })).mtimeNs, before.mtimeNs);
 });

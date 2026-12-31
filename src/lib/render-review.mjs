@@ -124,6 +124,11 @@ export function inspectWindow({ anchor, audio, video, overlays = [] }) {
 async function collectWindow(path, directory, window, rate) {
   const fps = parseRational(rate);
   const [start, end] = window.output_frames;
+  const samples = Math.round(end * sampleRate / fps) - Math.round(start * sampleRate / fps);
+  // Input seeking rebases timestamps to this window. Preserve offsets and packet
+  // gaps before raw PCM loses its timestamps, then cover the full picture tail.
+  const audioFilter = `aresample=${sampleRate}:async=1:first_pts=0,` +
+    `apad=whole_len=${samples},atrim=end_sample=${samples}`;
   const temp = await mkdtemp(join(tmpdir(), "render-review-"));
   try {
     // Decode one bounded interval once. Sample video on the plan clock even for VFR input.
@@ -132,7 +137,7 @@ async function collectWindow(path, directory, window, rate) {
       "-filter_complex", "[0:v:0]fps=" + rate + ":start_time=0,trim=end_frame=" + (end - start) + ",split[a][b];[a]scale=320:-2[image];[b]scale=64:36,format=gray[gray]",
       "-map", "[image]", "-threads", "1", "-q:v", "3", "-start_number", "0", join(temp, "%d.jpg"),
       "-map", "[gray]", "-threads", "1", "-f", "rawvideo", "pipe:1",
-      "-map", "0:a:0", "-ac", "1", "-ar", String(sampleRate), "-f", "s16le", join(temp, "audio.raw"),
+      "-map", "0:a:0", "-af", audioFilter, "-ac", "1", "-f", "s16le", join(temp, "audio.raw"),
     ], { encoding: "buffer" });
     window.audio = measureAudio(await readFile(join(temp, "audio.raw")));
     window.video = measureVideo(stdout);

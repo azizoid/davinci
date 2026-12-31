@@ -663,7 +663,6 @@ async function deliver(root, workspace, job, analysis, editorialPlan, bridgeOver
     if (settings.render_final) {
       await checkpoint(workspace, job, "rendered");
       await checks.check("resolve_render", () => verifyRender(join(outputPath, "final.mp4"), timing));
-      await checkpoint(workspace, job, "render_verified");
       delivery.status = "resolve_render_verified";
       delivery.render_path = join(hostOutputPath, "final.mp4");
     }
@@ -685,12 +684,14 @@ async function deliver(root, workspace, job, analysis, editorialPlan, bridgeOver
       await checkpoint(workspace, job, "rendered");
       return verifyRender(renderPath, timing);
     });
-    await checkpoint(workspace, job, "render_verified");
     if (!delivery.drt_path) delivery.status = "preview_verified";
     delivery.render_path = join(hostOutputPath, "final.mp4");
   }
 
   if (!settings.dry_run && settings.render_final) {
+    // Resume revalidates the saved delivery instead of requesting another render.
+    job.delivery = delivery;
+    await checkpoint(workspace, job, "render_verified");
     await checkRenderedTimeline(workspace, checks, delivery, editPlan, transcript, captions);
   }
   await checks.finish();

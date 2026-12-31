@@ -101,3 +101,25 @@ test("one frame render supplies a single evidence image", { skip: spawnSync("ffm
   const report = JSON.parse(await readFile(join(root, "validation/render-review.json"), "utf8"));
   assert.deepEqual(report.windows.map(w => w.frames.length), [1]);
 });
+
+test("audio follows the window clock across late starts, packet gaps and early endings", {
+  skip: spawnSync("ffmpeg", ["-version"]).status !== 0,
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), "review-gap-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await run("ffmpeg", [
+    "-v", "error", "-f", "lavfi", "-i", "color=size=160x90:rate=30:duration=5",
+    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4.65",
+    "-af", "aselect='gte(t,0.35)*not(between(t,2.3,2.7))'",
+    "-c:v", "libx264", "-threads", "1", "-c:a", "aac", join(root, "final.mp4"),
+  ]);
+  const timeline = { timeline_timebase: "30", segments: [{ timeline_start_frame: 0, source_start_frame: 0, source_end_frame: 150 }] };
+  await reviewRender({ jobPath: root, outputPath: root }, timeline, { words: [] }, []);
+  const report = JSON.parse(await readFile(join(root, "validation/render-review.json"), "utf8"));
+  assert.deepEqual(report.findings.filter(f => f.kind === "audio_gap").map(f => f.window), [0, 75, 149]);
+  for (const { audio, output_frames: [start, end] } of report.windows) {
+    assert.equal(audio.samples, (end - start) * 1600);
+  }
+  assert.equal(report.windows[0].audio.quiet_samples[0], 0);
+  assert.equal(report.windows.at(-1).audio.quiet_samples[1], 25600);
+});
