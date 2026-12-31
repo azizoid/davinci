@@ -59,3 +59,19 @@ for (const [width, height, rotated, title] of [
     assert.equal(outside, -1, "card intrudes into the outer 5% of the picture");
   });
 }
+
+test("a previously visible card that no longer fits stops repair before probing the source", verifiedJobOptions, async t => {
+  const root = await mkdtemp(join(tmpdir(), "preview-repair-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  // The missing source makes an accidental media probe fail with a different error.
+  await assert.rejects(renderFinalMedia({
+    sourcePath: join(root, "unavailable.mov"), outputPath: join(root, "candidate.mp4"),
+    projectAssetsPath: join(root, "assets"), trimOverlaps: true, expectedSkippedChapters: [],
+    probe: { video: { stream_index: 0, width: 160, height: 90 }, audio: { stream_index: 1 } },
+    plan: {
+      source_timebase: "30/1", timeline_timebase: "30/1",
+      chapters: [{ segment_index: 0, timeline_start_frame: 0, title: "W".repeat(100) }],
+      segments: [{ timeline_start_frame: 0, source_start_frame: 0, source_end_frame: 30, framing: { scale: 1 } }],
+    },
+  }), /change which chapter cards are visible/u);
+});
