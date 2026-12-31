@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Use the useful editing and review techniques from `video-use` to improve `davinchi-edit`, while keeping the app's Node, Docker, job, Resolve bridge, and FCPXML architecture. This is a roadmap only. Write and review a separate implementation plan for each phase before coding it.
+Use the useful editing and review techniques from `video-use` to improve `davinchi-edit`, while keeping the app's Node, Docker, job, Resolve bridge, and FCPXML architecture. This roadmap records the decisions for each phase. Write and review a separate implementation plan for each phase before coding it.
 
 The job handles routine edits, checks, and supported corrections automatically. The operator supplies the recording and receives the result. Ask for input when ambiguity could materially change meaning or an escalation condition prevents the job from continuing. [Autonomous workflow](../../specs/autonomous-workflow.md#escalation-policy).
 
@@ -25,7 +25,7 @@ This comparison uses the original [video-use skill at `43cfc56`](https://github.
 | On-demand visual cut review | Skip | Existing private waveforms and the saved edit plan provide source-level evidence for diagnosis. Phase 4 collects the additional frames and audio it needs around cuts in the rendered output. [Audio review](../../src/lib/audio-review.mjs), [original visual proposal](https://github.com/azizoid/davinci/issues/2). |
 | Rendered-output self-evaluation | Adapt for Resolve | The [render review](../../src/lib/render-review.mjs) follows duration and stream checks. Inspect actual playback around joins and at the beginning, middle, and end. Record frames, audio, captions, and source context with each finding's time range, confidence, review status, and check type. [Delivery checks](../../src/lib/delivery-checks.mjs), [Phase 4](https://github.com/azizoid/davinci/issues/4). |
 | Bounded repair | Adapt for Resolve | Jobs already have checkpoints and revisions. Link findings to the edit, source and output ranges, and affected caption or audio element. Apply supported reversible fixes, keep revision history and evidence, and expose unresolved findings after at most three passes. [Pipeline](../../src/lib/pipeline.mjs), [workspace](../../src/lib/workspace.mjs), [Phase 5](https://github.com/azizoid/davinci/issues/5). |
-| Project and style memory | Defer | Jobs preserve execution history and identify the latest revision. Evaluate the value of project-level style notes after the core review loop is working. [Artifact layout](../../specs/project-artifact-structure.md), [optional Phase 6](https://github.com/azizoid/davinci/issues/6). |
+| Project and style memory | Defer | Jobs preserve execution history and identify the latest revision. See the [Phase 6 assessment](#phase-6--treatments-and-project-memory) for when project preferences would help. |
 | Mandatory strategy confirmation for every edit | Skip | Routine edits use DaVinci's default profile and documented escalation conditions. [Autonomy policy](../../specs/autonomous-workflow.md#default-decision-policy). |
 | Upstream Python helpers, renderer, EDL, and session layout | Skip | Keep the Node/Docker pipeline, saved frame-based edit plan, FCPXML handoff, preview renderer, and optional native bridge. Store review evidence in the existing private job artifacts. [Runtime boundary](../../specs/runtime-deployment.md), [artifact layout](../../specs/project-artifact-structure.md). |
 
@@ -65,6 +65,31 @@ There are at most three inspection slots, including interrupted attempts. Passes
 
 A retry compares input fingerprints with the last pass and reconciles an interrupted installation using the candidate checksum. Matching reports can be reused. Changed inputs need a remaining inspection slot. Unresolved findings stay visible in the final report, journal and delivery warnings. Failed technical checks continue to block publication. The journal and pass evidence are private and separate from the public inventory.
 
+## Phase 6 — Treatments and project memory
+
+[Issue #6](https://github.com/azizoid/davinci/issues/6) asks which techniques fit the existing exports. These decisions cover the pipeline at `7089ef2`. Only safe areas need new implementation among the accepted items. This assessment leaves all exports and job settings unchanged.
+
+| Candidate | Decision | Rationale and export mapping |
+| --- | --- | --- |
+| Grading | Accepted | Keep one bounded [SDR correction](../../src/lib/grade.mjs) per recording to avoid color shifts at dialogue cuts. The [DRT builder](../../src/lib/drt.mjs) applies the same editable CDL to node 1 on each clip. Keep per-cut looks and automatic HDR grading out of scope. The other exports do not reproduce this grade. |
+| Captions | Accepted | Keep the optional [SRT sidecar](../../src/lib/plan.mjs) across exports. [Delivery checks](../../src/lib/delivery-checks.mjs) can verify text and timing against retained speech. The player or editor controls placement. Defer styling and burn-in. A future Resolve subtitle track would need an import and re-export test for cue timing and text. |
+| Titles | Accepted | Keep frame-based chapter metadata so editors can navigate without committing to a graphic. The [native DRT path](../../host/finish.lua) requests timeline markers, [FCPXML](../../src/lib/fcpxml.mjs) writes chapter markers and the [standard bridge](../../host/resolve_bridge.py) leaves chapters in `chapters.json`. Only the requested [MP4 preview](../../src/lib/render.mjs) draws cards. Defer generated Resolve title clips until a visible, editable title is required. |
+| Automatic animation | Rejected | The current framing controls apply a static transform per segment. Baking motion graphics into a preview would leave the editable timelines without matching controls. Reconsider editable Fusion clips only for a specific motion design brief. |
+| Safe areas | Accepted | Prioritize fitting visible preview cards inside the output frame. [Review](../../src/lib/render-review.mjs) and [repair](../../src/lib/repair.mjs) address timing overlaps but cannot establish whether the text fits. Timeline markers occupy no picture area. Future native titles would need their own placement checks. |
+| Project and style memory | Deferred | A job already records its settings and revisions can reuse saved analysis. Revisit opt-in preferences if users repeatedly apply the same overrides within a project. A running session log would retain unrelated material and could silently alter later edits. |
+
+### Recommended next change — Preview title placement
+
+The renderer centers a 44 px title at `y=h-135`. On a 160 × 90 frame the text starts at −45 px. A line wider than the frame also starts off screen. Shortening a card cannot correct either problem.
+
+Plan this change separately. Calculate margins from the displayed frame after rotation, measure the text and its background, and wrap or scale within a readable range. If no layout fits, omit only the visible card, warn in the delivery report and retain the chapter metadata. Verify bounds on landscape, portrait, rotated and small fixtures with long words and multilingual titles. Check that card timing, chapter data and SRT cues stay intact. Playback with the intended subtitle settings is still needed to judge readability, face coverage and overlap with captions.
+
+### If project preferences become useful
+
+[Publication](../../src/lib/workspace.mjs) replaces `project.json` on each successful edit. A future versioned `projects/<slug>/style.json` could sit beside it. Limit the file to explicit preferences such as pacing and caption inclusion. Exclude transcripts, credentials, planner selection, rights confirmation and permission to render.
+
+For a new edit, explicit options would take precedence over opted-in preferences, then defaults. Save the resolved values and preference version in the settings of [`.work/<job-id>/job.json`](../../specs/project-artifact-structure.md). [Resume and replan](../../src/lib/pipeline.mjs) would use that snapshot even if the style file changed. A replan could override individual values for its new revision.
+
 ## Phases
 
 | Phase | Scope | GitHub issue |
@@ -74,7 +99,7 @@ A retry compares input fingerprints with the last pass and reconciles an interru
 | 3. Resolve editing craft rules | Adapt selected rules such as word-safe boundaries, frame alignment, useful padding, cadence-aware pauses, meaningful audio events, short fades, and caption timing/order. Check the FCPXML, bridge, and preview paths, and encode only invariants that are missing. Keep uncertain, meaning-changing cuts reviewable. | [#3](https://github.com/azizoid/davinci/issues/3) |
 | 4. Rendered-timeline review | Apply the Phase 3 rules to the finished render. Locate cut boundaries from the saved edit plan and collect frames, audio evidence, captions, and source context at cuts and representative points. Record findings with source and output ranges and distinguish deterministic checks from model or human judgment. | [#4](https://github.com/azizoid/davinci/issues/4) |
 | 5. Bounded review and repair | Connect review findings to edits and source/output ranges. Apply only supported, reversible corrections, preserve revisions and resumable job state, and cap automatic review/repair at three passes. Leave unresolved findings visible for a person. Depends on Phase 4. | [#5](https://github.com/azizoid/davinci/issues/5) |
-| 6. Optional treatments and project memory | After the core review loop, assess grading, captions, titles, animation, safe areas, and concise style/project memory. Adopt only ideas that fit Resolve-native structures; record what is deferred or out of scope. | [#6](https://github.com/azizoid/davinci/issues/6) |
+| [6. Optional treatments and project memory](#phase-6--treatments-and-project-memory) | Keep SDR correction, SRT and chapter metadata. Prioritize safe preview title placement, defer style memory and skip automatic animation. | [#6](https://github.com/azizoid/davinci/issues/6) |
 
 ## Sequence and guardrails
 
@@ -82,6 +107,6 @@ A retry compares input fingerprints with the last pass and reconciles an interru
 2. Start Phase 3 from the existing frame-based edit plan and Resolve delivery paths.
 3. Build Phase 4 on the Phase 3 rules and the saved edit plan. Phase 4 collects its own evidence from the render and corresponding source ranges.
 4. Start Phase 5 after Phase 4 produces traceable findings. Keep the three-pass limit and human review of unresolved or meaning-changing edits.
-5. Treat Phase 6 as optional and defer it until the core review loop is useful.
+5. Use the Phase 6 decisions to scope optional changes after the core review loop. Plan and review each new behavior before implementation.
 
 For each phase, first use a higher-capability model to produce a detailed implementation plan, review that plan, then implement and verify that phase before planning the next one. Do not transplant video-use's Python stack; port only techniques that fit the existing DaVinci app and its user-control model.
