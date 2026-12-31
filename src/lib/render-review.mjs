@@ -210,6 +210,7 @@ export async function reviewRender(workspace, plan, transcript, options = {}) {
     try {
       await collectWindow(path, directory, window, plan.timeline_timebase, framesPath);
     } catch (error) {
+      error.reviewAnchor = window.anchor;
       await writeJson(report, { job_id: plan.plan_id, status: "failed", anchor: window.anchor, message: error.message.slice(0, 500) });
       throw error;
     }
@@ -218,11 +219,12 @@ export async function reviewRender(workspace, plan, transcript, options = {}) {
     }
   }
   const status = findings.length ? "needs_review" : "no_flags";
-  await writeJson(report, {
+  const evidence = {
     schema_version: "1.0", job_id: plan.plan_id, timebase: plan.timeline_timebase, status,
     media: "final.mp4", pass, windows, findings,
     manual_checks: [{ kind: "overlay", check_type: "human", status: "pending",
       instruction: "Inspect sampled frames for clipped, obscured or mistimed overlays and compare with sidecar cues." }],
-  });
-  return { report: "render-review.json", windows: windows.length, findings: findings.length, review_status: status };
+  };
+  await writeJson(report, evidence);
+  return evidence;
 }

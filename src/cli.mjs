@@ -43,6 +43,9 @@ async function main() {
   }
   if (result.project_export_path) console.log(`[${result.job_id}] Resolve project export: ${result.project_export_path}`);
   if (result.render_path) console.log(`[${result.job_id}] rendered: ${result.render_path}`);
+  if (result.render_review?.repairs?.length) {
+    console.log(`[${result.job_id}] Applied ${result.render_review.repairs.join(", ")}. See .work/${result.job_id}/validation/repair-history.json.`);
+  }
   for (const warning of result.warnings || []) console.warn(warning);
   if (result.status === "dry_run") console.log(`[${result.job_id}] dry run complete`);
 }
