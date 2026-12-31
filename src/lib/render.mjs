@@ -1,5 +1,6 @@
 import { readdir } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 
 import { alignedAudioFilter } from "./audio-alignment.mjs";
 import { layoutPreviewTitles } from "./preview-titles.mjs";
@@ -43,23 +44,30 @@ export async function discoverMusicTrack(workspacePath, explicitPath) {
   return tracks[0] || null;
 }
 
-export async function renderFinalMedia({ sourcePath, outputPath, plan, probe, projectAssetsPath, musicPath, alignment, trimOverlaps = false }) {
+export async function renderFinalMedia({
+  sourcePath, outputPath, plan, probe, projectAssetsPath, musicPath, alignment,
+  trimOverlaps = false, expectedSkippedChapters,
+}) {
   const segments = plan.segments;
   if (!segments.length) throw new Error("Cannot render a timeline without kept segments.");
 
-  alignment ??= await probeAudioAlignment(sourcePath, probe.video.stream_index, probe.audio.stream_index);
   await ensureDir(projectAssetsPath);
+  const { width, height } = displayDimensions(probe.video);
+  const { filters, skipped } = await layoutPreviewTitles(previewCards(plan), projectAssetsPath, width, height);
+  if (expectedSkippedChapters !== undefined && !isDeepStrictEqual(skipped, expectedSkippedChapters)) {
+    throw new Error("Title correction would change which chapter cards are visible.");
+  }
+  const cards = previewCards(plan, trimOverlaps, skipped);
+
+  alignment ??= await probeAudioAlignment(sourcePath, probe.video.stream_index, probe.audio.stream_index);
   const argumentsList = ["-y", "-copyts", "-i", sourcePath];
   if (musicPath) argumentsList.push("-stream_loop", "-1", "-i", musicPath);
 
   const filterParts = [];
   const framesPerSecond = parseRational(plan.source_timebase);
-  const { width, height } = displayDimensions(probe.video);
   const aspect = probe.video.sample_aspect_ratio;
   const ratio = /^[1-9]\d*:[1-9]\d*$/u.test(aspect) ? aspect.split(":") : ["1", "1"];
   if (Math.abs(probe.video.rotation % 180) === 90) ratio.reverse();
-  const { filters, skipped } = await layoutPreviewTitles(previewCards(plan), projectAssetsPath, width, height);
-  const cards = previewCards(plan, trimOverlaps, skipped);
   const dialogue = alignedAudioFilter(alignment, RENDER_SAMPLE_RATE);
   filterParts.push(
     `[0:${alignment.audio_stream_index}]${voiceFilter(dialogue)},` +

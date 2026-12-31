@@ -208,7 +208,7 @@ test("overlap repair trims up to the next visible card across an omitted chapter
   assert.ok(!windows.some(w => w.anchor === 12));
 });
 
-test("resume declines a repair that changes which chapter cards are visible", verifiedJobOptions, async t => {
+test("resume declines a visibility change before encoding the repair", verifiedJobOptions, async t => {
   const f = await fixture(t, [
     { start_ms: 0, title: "First" }, { start_ms: 800, title: "Second" }, { start_ms: 1500, title: "Third" },
   ]);
@@ -222,9 +222,12 @@ test("resume declines a repair that changes which chapter cards are visible", ve
 
   const delivery = await f.resume();
   const history = await json(f.history);
-  const repair = history.passes.find(pass => pass.repair?.type === "trim_chapter_cards")?.repair;
-  assert.equal(repair?.status, "declined");
-  assert.match(repair.reason, /change which chapter cards are visible/u);
+  const pass = history.passes.find(pass => pass.repair?.type === "trim_chapter_cards");
+  assert.equal(pass?.repair.status, "declined");
+  assert.match(pass.repair.reason, /change which chapter cards are visible/u);
+  const directory = join(f.validation, "repairs", String(pass.number));
+  await assert.rejects(stat(join(directory, "candidate.mp4")), { code: "ENOENT" });
+  await assert.rejects(stat(join(directory, "original.mp4")), { code: "ENOENT" });
   assert.equal(await sha256(f.render), original);
   assert.deepEqual(delivery.render_review.repairs, []);
   assert.ok(history.unresolved.includes("overlay_overlap:24"));

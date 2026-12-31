@@ -83,13 +83,11 @@ async function stageCorrection(context, pass, directory) {
     return path;
   }
   const path = join(directory, "candidate.mp4");
-  const render = await renderFinalMedia({
+  await renderFinalMedia({
     sourcePath: join(workspace.projectPath, job.edit_media.path), outputPath: path,
-    projectAssetsPath: join(directory, "assets"), plan, probe, alignment, trimOverlaps: true,
+    projectAssetsPath: join(directory, "assets"), plan, probe, alignment,
+    trimOverlaps: true, expectedSkippedChapters: context.skippedChapters,
   });
-  if (!isDeepStrictEqual(render.treatments.skipped_chapter_indices, context.skippedChapters)) {
-    throw new Error("Title correction would change which chapter cards are visible.");
-  }
   pass.repair.verification = await verifyRender(path, timing);
   const backup = join(directory, "original.mp4");
   await copyFile(join(workspace.outputPath, "final.mp4"), backup, constants.COPYFILE_EXCL);
