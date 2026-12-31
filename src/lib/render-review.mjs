@@ -1,0 +1,176 @@
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { sourceRangeToFrames } from "./plan.mjs";
+import { parseRational, run, writeJson, writeText } from "./runtime.mjs";
+
+const sampleRate = 48000;
+const width = 64;
+const height = 36;
+
+function timelineEnd(segment) {
+  return segment.timeline_start_frame + segment.source_end_frame - segment.source_start_frame;
+}
+
+// All intervals are half-open. A join belongs to the incoming segment.
+export function reviewWindows(plan, words, cues, extraAnchors = [], preview = false) {
+  const fps = parseRational(plan.timeline_timebase);
+  const total = timelineEnd(plan.segments.at(-1));
+  const cuts = new Set(plan.segments.slice(1).map(s => s.timeline_start_frame));
+  const cards = preview ? (plan.chapters || []).filter(c => plan.segments[c.segment_index]) : [];
+  const anchors = new Set([...cuts, 0, Math.floor(total / 4), Math.floor(total / 2),
+    Math.floor(3 * total / 4), total - 1, ...extraAnchors, ...cards.map(c => c.timeline_start_frame).filter(n => n >= 0 && n < total)]);
+  const radius = Math.ceil(fps / 2);
+  return [...anchors].map(anchor => {
+    const start = Math.max(0, anchor - radius);
+    const end = Math.min(total, anchor + radius);
+    const sources = [];
+    for (const segment of plan.segments) {
+      if (segment.timeline_start_frame >= end) break;
+      if (timelineEnd(segment) <= start) continue;
+      const from = Math.max(start, segment.timeline_start_frame);
+      const to = Math.min(end, timelineEnd(segment));
+      const offset = segment.source_start_frame - segment.timeline_start_frame;
+      sources.push({
+        segment_id: segment.segment_id, output_frames: [from, to], source_frames: [from + offset, to + offset],
+        words: words.filter(w => w.end_s * fps > from + offset && w.start_s * fps < to + offset)
+          .map(({ id, text, start_s, end_s }) => ({ id, text, start_s, end_s })),
+      });
+    }
+    const captions = cues.filter(c => c.end_ms * fps > start * 1000 && c.start_ms * fps < end * 1000);
+    // Preview cards share a fixed position and end at four seconds or the shot boundary.
+    const overlays = cards.filter(c => c.timeline_start_frame <= anchor
+      && anchor < timelineEnd(plan.segments[c.segment_index])
+      && anchor - c.timeline_start_frame < 4 * fps);
+    return { anchor, cut: cuts.has(anchor), output_frames: [start, end], sources, captions, overlays };
+  });
+}
+
+export function meaningFindings(plan, probe, ranges, evidence) {
+  return ranges.flatMap(range => {
+    const { start_frame, end_frame } = sourceRangeToFrames(range, probe);
+    return plan.segments.flatMap(segment => {
+      const start = Math.max(start_frame, segment.source_start_frame);
+      const end = Math.min(end_frame, segment.source_end_frame);
+      if (start >= end) return [];
+      const offset = segment.timeline_start_frame - segment.source_start_frame;
+      return [{
+        kind: "meaning_uncertain", check_type: "editorial", status: "needs_review", confidence: "unknown",
+        reason: range.reason, segment_id: segment.segment_id, source_frames: [start, end],
+        output_frames: [start + offset, end + offset], evidence,
+      }];
+    });
+  });
+}
+
+export function measureAudio(pcm) {
+  let previous = 0, step = 0, position = 0, quiet = 0, gap = 0, gapEnd = 0, sum = 0;
+  for (let i = 0; i < pcm.length / 2; i++) {
+    const value = pcm.readInt16LE(i * 2) / 32768;
+    sum += value * value;
+    const change = Math.abs(value - previous);
+    if (i && change > step) {
+      step = change;
+      position = i;
+    }
+    previous = value;
+    quiet = Math.abs(value) < 0.001 ? quiet + 1 : 0;
+    if (quiet > gap) {
+      gap = quiet;
+      gapEnd = i + 1;
+    }
+  }
+  const samples = pcm.length / 2;
+  return { samples, sample_rate: sampleRate, rms: samples ? Math.sqrt(sum / samples) : 0,
+    max_step: step, step_sample: position, quiet_samples: [gapEnd - gap, gapEnd] };
+}
+
+export function measureVideo(gray, size = width * height) {
+  if (!gray.length || gray.length % size) throw new Error("Missing or incomplete rendered frame.");
+  let max = 0, index = 0;
+  for (let i = size; i < gray.length; i += size) {
+    let sum = 0;
+    for (let j = i; j < i + size; j++) sum += Math.abs(gray[j] - gray[j - size]);
+    const delta = sum / (255 * size);
+    if (delta > max) {
+      max = delta;
+      index = i / size;
+    }
+  }
+  return { count: gray.length / size, max_luma_delta: max, change_frame: index };
+}
+
+export function inspectWindow({ anchor, audio, video, overlays = [] }) {
+  const findings = [];
+  function flag(kind) {
+    findings.push({ kind, window: anchor, check_type: "heuristic", status: "needs_review", confidence: 0.5 });
+  }
+  if (overlays.length > 1 && overlays.some(c => c.timeline_start_frame === anchor)) {
+    findings.push({ kind: "overlay_overlap", window: anchor, check_type: "deterministic", status: "needs_review", confidence: 1 });
+  }
+  if (video.max_luma_delta >= 0.3) flag("visual_discontinuity");
+  if (audio.max_step >= 0.8) flag("audio_pop");
+  if (!audio.samples || audio.quiet_samples[1] - audio.quiet_samples[0] >= sampleRate * 0.2) flag("audio_gap");
+  return findings;
+}
+
+async function collectWindow(path, directory, window, rate) {
+  const fps = parseRational(rate);
+  const [start, end] = window.output_frames;
+  const temp = await mkdtemp(join(tmpdir(), "render-review-"));
+  try {
+    // Decode one bounded interval once. Sample video on the plan clock even for VFR input.
+    const { stdout } = await run("ffmpeg", [
+      "-v", "error", "-nostdin", "-ss", (start / fps).toFixed(6), "-t", ((end - start) / fps).toFixed(6), "-i", path,
+      "-filter_complex", "[0:v:0]fps=" + rate + ":start_time=0,trim=end_frame=" + (end - start) + ",split[a][b];[a]scale=320:-2[image];[b]scale=64:36,format=gray[gray]",
+      "-map", "[image]", "-threads", "1", "-q:v", "3", "-start_number", "0", join(temp, "%d.jpg"),
+      "-map", "[gray]", "-threads", "1", "-f", "rawvideo", "pipe:1",
+      "-map", "0:a:0", "-ac", "1", "-ar", String(sampleRate), "-f", "s16le", join(temp, "audio.raw"),
+    ], { encoding: "buffer" });
+    window.audio = measureAudio(await readFile(join(temp, "audio.raw")));
+    window.video = measureVideo(stdout);
+    const pivot = window.anchor - start;
+    const change = window.video.change_frame;
+    const indices = new Set([0, pivot - 1, pivot, change - 1, change, window.video.count - 1]);
+    window.frames = [];
+    for (const index of [...indices].sort((a, b) => a - b)) {
+      if (index < 0 || index >= window.video.count) continue;
+      const file = "render-frames/" + window.anchor + "-" + index + ".jpg";
+      await writeText(join(directory, file), await readFile(join(temp, index + ".jpg")));
+      window.frames.push({ output_frame: start + index, path: file });
+    }
+  } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+}
+
+export async function reviewRender(workspace, plan, transcript, cues, warning, preview) {
+  const directory = join(workspace.jobPath, "validation");
+  const report = join(directory, "render-review.json");
+  const path = join(workspace.outputPath, "final.mp4");
+  const fps = parseRational(plan.timeline_timebase);
+  const cue = cues[Number(warning?.match(/Caption cue (\d+)/u)?.[1]) - 1];
+  const frame = Math.floor(cue?.start_ms * fps / 1000);
+  const located = frame >= 0 && frame < timelineEnd(plan.segments.at(-1));
+  const windows = reviewWindows(plan, transcript.words, cues, located ? [frame] : [], preview);
+  const findings = [];
+  if (warning) findings.push({
+    kind: "caption_error", check_type: "deterministic", status: "needs_review", confidence: 1,
+    reason: warning, cue, ...(located ? { window: frame } : { scope: "whole_timeline", windows: windows.map(w => w.anchor) }),
+  });
+  // Invalidate prior evidence before replacing any frames on resume.
+  await writeJson(report, { job_id: plan.plan_id, status: "collecting" });
+  for (const window of windows) {
+    await collectWindow(path, directory, window, plan.timeline_timebase);
+    findings.push(...inspectWindow(window));
+  }
+  const status = findings.length ? "needs_review" : "no_flags";
+  await writeJson(report, {
+    schema_version: "1.0", job_id: plan.plan_id, timebase: plan.timeline_timebase, status,
+    media: "final.mp4", windows, findings,
+    manual_checks: [{ kind: "overlay", check_type: "human", status: "pending",
+      instruction: "Inspect sampled frames for clipped, obscured or mistimed overlays and compare with sidecar cues." }],
+  });
+  return { report: "render-review.json", windows: windows.length, findings: findings.length, review_status: status };
+}

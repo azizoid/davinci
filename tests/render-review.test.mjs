@@ -1,0 +1,80 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
+import { run } from "../src/lib/runtime.mjs";
+import { reviewRender, reviewWindows, measureAudio, measureVideo, inspectWindow } from "../src/lib/render-review.mjs";
+
+const plan = {
+  timeline_timebase: "30000/1001",
+  segments: [
+    { timeline_start_frame: 0, source_start_frame: 10, source_end_frame: 40 },
+    { timeline_start_frame: 30, source_start_frame: 90, source_end_frame: 120 },
+  ],
+};
+
+test("a midpoint cut includes both source sides and keeps representative anchors unique", () => {
+  const windows = reviewWindows(plan, [{ id: "w", text: "hello", start_s: 3.1, end_s: 3.2 }], [
+    { start_ms: 990, end_ms: 1200, text: "hello" },
+  ]);
+  assert.deepEqual(windows.map(w => w.anchor), [30, 0, 15, 45, 59]);
+  const cut = windows[0];
+  assert.deepEqual(cut.output_frames, [15, 45]);
+  assert.deepEqual(cut.sources.map(s => s.source_frames), [[25, 40], [90, 105]]);
+  assert.equal(cut.sources[1].words[0].id, "w");
+  assert.equal(cut.captions[0].text, "hello");
+  assert.equal(cut.cut, true);
+  const tiny = reviewWindows({ ...plan, segments: [{ ...plan.segments[0], source_end_frame: 11 }] }, [], []);
+  assert.deepEqual(tiny.map(w => w.output_frames), [[0, 1]]);
+});
+
+test("measurements flag a hard transition, pop and silence as uncertain, and tolerate clean input", () => {
+  const pcm = Buffer.alloc(48000 * 2);
+  pcm.writeInt16LE(32767, 48000);
+  const pixels = Buffer.concat([Buffer.alloc(4), Buffer.alloc(4, 255)]);
+  const w = { anchor: 30, audio: measureAudio(pcm), video: measureVideo(pixels, 4) };
+  const flags = inspectWindow(w);
+  assert.deepEqual(flags.map(f => f.kind).sort(), ["audio_gap", "audio_pop", "visual_discontinuity"]);
+  assert.ok(flags.every(f => f.status === "needs_review" && f.window === 30 && f.confidence < 1));
+  assert.deepEqual(inspectWindow({ ...w, audio: measureAudio(Buffer.alloc(96000, 10)), video: measureVideo(Buffer.alloc(8), 4) }), []);
+  assert.throws(() => measureVideo(Buffer.alloc(0), 4), /frame/i);
+});
+
+test("preview chapter anchors include expected titles and overlapping cards", () => {
+  const chapters = [
+    { segment_index: 0, timeline_start_frame: 2, title: "First" },
+    { segment_index: 0, timeline_start_frame: 10, title: "Second" },
+  ];
+  const windows = reviewWindows({ ...plan, chapters }, [], [], [], true);
+  const card = windows.find(w => w.anchor === 10);
+  assert.deepEqual(card.overlays.map(o => o.title), ["First", "Second"]);
+  const flags = inspectWindow({ ...card, audio: measureAudio(Buffer.alloc(2)), video: measureVideo(Buffer.alloc(4), 4) });
+  assert.equal(flags[0].kind, "overlay_overlap");
+  assert.equal(flags[0].check_type, "deterministic");
+  assert.ok(!reviewWindows({ ...plan, chapters }, [], []).some(w => w.anchor === 10));
+});
+
+test("render evidence locates the actual transition at a fractional-rate join", {
+  skip: spawnSync("ffmpeg", ["-version"]).status !== 0,
+}, async t => {
+  const root = await mkdtemp(join(tmpdir(), "review-clock-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await run("ffmpeg", [
+    "-v", "error", "-f", "lavfi", "-i", "color=black:size=160x90:rate=30000/1001",
+    "-f", "lavfi", "-i", "anullsrc=r=48000:cl=mono",
+    "-vf", "drawbox=color=white:t=fill:enable='gte(n,30)'", "-t", "2.002",
+    "-c:v", "libx264", "-threads", "1", "-c:a", "aac", join(root, "final.mp4"),
+  ]);
+  await reviewRender({ jobPath: root, outputPath: root }, { ...plan, plan_id: "clock" }, { words: [] }, []);
+  const report = JSON.parse(await readFile(join(root, "validation/render-review.json"), "utf8"));
+  const cut = report.windows.find(w => w.cut);
+  assert.equal(cut.output_frames[0] + cut.video.change_frame, 30);
+  assert.ok(cut.frames.some(f => f.output_frame === 29));
+  assert.ok(cut.frames.some(f => f.output_frame === 30));
+  assert.ok(report.findings.some(f => f.window === 30 && f.kind === "visual_discontinuity"));
+  assert.ok(report.findings.some(f => f.window === 30 && f.kind === "audio_gap"));
+  assert.ok(report.windows.some(w => w.frames.some(f => f.output_frame === 59)));
+});

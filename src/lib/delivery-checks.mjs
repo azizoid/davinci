@@ -165,12 +165,21 @@ function srtTimeMs(timestamp) {
   return ((hours * 60 + minutes) * 60 + seconds) * 1000 + millis;
 }
 
+export async function readCaptionCues(srtPath) {
+  const content = (await readFile(srtPath, "utf8")).replaceAll("\r\n", "\n").trim();
+  const cues = content ? content.split(/\n(?:[ \t]*\n)+/u) : [];
+  return cues.map(cue => {
+    const [number, timing, ...lines] = cue.split("\n");
+    const [startTime, endTime, ...extraTimes] = timing?.trim().split(/\s+-->\s+/u) || [];
+    return { number, start_ms: srtTimeMs(startTime), end_ms: srtTimeMs(endTime), extraTimes, text: lines.join(" ").trim() };
+  });
+}
+
 export async function verifyCaptions(srtPath, transcript, editPlan, probe) {
   const classified = classifySourceWords(transcript, editPlan, probe);
   assertWholeWords(classified);
   const retained = classified.filter(({ status }) => status === "kept");
-  const content = (await readFile(srtPath, "utf8")).replaceAll("\r\n", "\n").trim();
-  const cues = content ? content.split(/\n(?:[ \t]*\n)+/u) : [];
+  const cues = await readCaptionCues(srtPath);
   const fps = parseRational(editPlan.timeline_timebase || probe.video.fps_expression) || probe.video.fps;
   const frameMs = 1000 / fps;
   const final = editPlan.segments.at(-1);
@@ -181,17 +190,13 @@ export async function verifyCaptions(srtPath, transcript, editPlan, probe) {
   let previousEnd = 0;
   let wordIndex = 0;
   for (const [cueIndex, cue] of cues.entries()) {
-    const [number, timing, ...lines] = cue.split("\n");
-    const [startTime, endTime, ...extraTimes] = timing?.trim().split(/\s+-->\s+/u) || [];
-    const start = srtTimeMs(startTime);
-    const end = srtTimeMs(endTime);
+    const { number, start_ms: start, end_ms: end, text, extraTimes } = cue;
     if (number.trim() !== String(cueIndex + 1) || extraTimes.length || !Number.isSafeInteger(start) || !Number.isSafeInteger(end)
       || start < previousEnd || end <= start || end > durationMs) {
       throw new Error(`Caption cue ${cueIndex + 1} has invalid time or ordering.`);
     }
     previousEnd = end;
 
-    const text = lines.join(" ").trim();
     if (!text) throw new Error(`Caption cue ${cueIndex + 1} has no text.`);
     const terms = text.split(/\s+/u);
     const first = retained[wordIndex];

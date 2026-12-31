@@ -205,6 +205,27 @@ test("selects only the requested timeline and keeps that choice through resume a
     const { manifest, work, project } = await currentJob(root, jobId);
     const output = join(project, "edits", jobId);
     const inventory = JSON.parse(await readFile(join(output, "delivery.json"), "utf8"));
+    const review = join(work, "validation/render-review.json");
+    if (manifest.settings.render_final) {
+      const report = JSON.parse(await readFile(review, "utf8"));
+      assert.equal(report.job_id, jobId);
+      assert.ok(report.windows.length >= 5);
+      for (const window of report.windows) {
+        assert.ok(window.audio.samples > 0);
+        assert.ok(window.sources.length);
+        assert.ok((await readFile(join(work, "validation", window.frames[0].path))).length > 20);
+      }
+      assert.equal(report.manual_checks[0].kind, "overlay");
+      assert.ok(!inventory.outputs.includes("render-review.json"));
+      if (manifest.delivery.warnings?.some(message => message.includes("Caption export skipped"))) {
+        const error = report.findings.find(f => f.kind === "caption_error");
+        assert.ok(report.windows.some(w => w.anchor === error.window));
+      } else {
+        assert.ok(report.windows.some(w => w.captions.length));
+        await writeFile(join(output, "captions.srt"), "1\n00:00:00,300 --> 00:00:00,500\nwrong");
+        await writeFile(review, "stale");
+      }
+    } else await assert.rejects(readFile(review), { code: "ENOENT" });
     assert.equal(manifest.settings.export_target, target);
     assert.equal(stdout.includes(`node host/import-final-cut.mjs --project source --job ${jobId}`), target === "final-cut-pro");
     for (const [editor, file, key, label] of [
@@ -222,7 +243,7 @@ test("selects only the requested timeline and keeps that choice through resume a
     return { jobId, manifest, work };
   }
 
-  const first = await checkExport(await edit(inputs, ["--render-final"], configured), "final-cut-pro");
+  const first = await checkExport(await edit(inputs, ["--render-final", "--captions"], configured), "final-cut-pro");
   assert.equal(first.manifest.delivery.status, "preview_verified");
   const jobArgs = ["--project", "source", "--job", first.jobId];
   first.manifest.state = "ready_to_publish";

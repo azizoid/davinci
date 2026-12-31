@@ -5,7 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 
 import { alignedAudioFilter, ANALYSIS_SAMPLE_RATE, AUDIO_ANALYSIS_MANIFEST, createAudioAnalysisManifest, proveLegacyAudioMapping } from "./audio-alignment.mjs";
 import { measurePauseEvidence, writeAudioCutReviews } from "./audio-review.mjs";
-import { trackDeliveryChecks, verifyCaptions, verifyEditPlan, verifyFcpXml, verifyProjectExport, verifyRender, verifyResolveSnapshot, verifyReviewCoverage, verifySavedPauseProtection } from "./delivery-checks.mjs";
+import { readCaptionCues, trackDeliveryChecks, verifyCaptions, verifyEditPlan, verifyFcpXml, verifyProjectExport, verifyRender, verifyResolveSnapshot, verifyReviewCoverage, verifySavedPauseProtection } from "./delivery-checks.mjs";
 import { DRT, dialogueFile, finishResolve, resolveVoice, verifyNative } from "./drt.mjs";
 import { buildCodexRequest, buildEditorialView, createEditorialPlan, finalizeEditorialPlan, validateRanges } from "./editor.mjs";
 import { editorialSettings } from "./editorial-providers.mjs";
@@ -13,6 +13,7 @@ import { prepareEditMedia } from "./edit-media.mjs";
 import { createFcpXml, FINAL_CUT_BUNDLE } from "./fcpxml.mjs";
 import { buildEditPlan, buildObservations, buildPauseCandidates, buildSrt, pictureDurationSeconds, upgradeEditPlan } from "./plan.mjs";
 import { extractAnalysisAudio, probeAudioAlignment, probeMedia, probeVideoTiming, selectDialogueTrack } from "./probe.mjs";
+import { meaningFindings, reviewRender } from "./render-review.mjs";
 import { discoverMusicTrack, renderFinalMedia } from "./render.mjs";
 import { createResolveRequest, executeResolve, resolveBridgeEndpoint } from "./resolve-client.mjs";
 import { ensureDir, fileExists, listFiles, redactProviderSecrets, sha256, slugify, writeJson, writeText } from "./runtime.mjs";
@@ -456,6 +457,7 @@ export async function runResume(root, options) {
       if (!job.settings.dry_run && job.settings.render_final) {
         const renderCheck = mode === "bridge" ? "resolve_render" : "preview_render";
         await checks.check(renderCheck, () => verifyRender(join(outputPath, "final.mp4"), timing));
+        await checkRenderedTimeline(workspace, checks, job.delivery, editPlan, transcript, captions);
       }
       await checks.finish();
       await writeDelivery(workspace, job.delivery, captions, target);
@@ -596,7 +598,11 @@ async function deliver(root, workspace, job, analysis, editorialPlan, bridgeOver
     if (captions?.warning) draft.warnings.push(`Caption export skipped: ${captions.warning}`);
     const ranges = [editPlan, editorialPlan].flatMap((plan) => plan.review_ranges || []);
     const unique = new Map(ranges.map((range) => [`${range.start_ms}:${range.end_ms}:${range.reason}`, range]));
-    await writeJson(join(outputPath, "review.json"), { ...draft, review_ranges: [...unique.values()] });
+    const review_ranges = [...unique.values()];
+    await writeJson(join(outputPath, "review.json"), {
+      ...draft, review_ranges, timebase: editPlan.timeline_timebase,
+      findings: meaningFindings(editPlan, probe, review_ranges, resolveXml ? RESOLVE_TIMELINE : FINAL_CUT_XML),
+    });
     await checkpoint(workspace, job, draft.status);
     return draft;
   }
@@ -669,11 +675,29 @@ async function deliver(root, workspace, job, analysis, editorialPlan, bridgeOver
     delivery.render_path = join(hostOutputPath, "final.mp4");
   }
 
+  if (!settings.dry_run && settings.render_final) {
+    await checkRenderedTimeline(workspace, checks, delivery, editPlan, transcript, captions);
+  }
   await checks.finish();
   await writeDelivery(workspace, delivery, captions, target);
   job.delivery = delivery;
   await finish(workspace, job);
   return delivery;
+}
+
+async function checkRenderedTimeline(workspace, checks, delivery, plan, transcript, captions) {
+  delivery.render_review = await checks.check("render_review", async () => {
+    const path = join(workspace.outputPath, "captions.srt");
+    let cues = [];
+    if (captions) {
+      try {
+        cues = await readCaptionCues(path);
+      } catch (error) {
+        if (!captions.warning) throw error;
+      }
+    }
+    return reviewRender(workspace, plan, transcript, cues, captions?.warning, delivery.mode !== "bridge");
+  });
 }
 
 async function checkCaptionExport(workspace, job, checks, transcript, editPlan, probe, createIfMissing) {
