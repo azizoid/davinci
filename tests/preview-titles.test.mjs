@@ -11,6 +11,7 @@ import { verifiedJobOptions } from "./verified-job-fixture.mjs";
 
 for (const [width, height, rotated, title] of [
   [160, 90, false, "Начало"],
+  [160, 288, false, "Summer workshop for digital artists"],
   [960, 540, false, "W".repeat(46)],
   [180, 320, false, "Глава 100% готова"],
   [180, 320, true, "Большие открытия в городе"],
@@ -31,7 +32,10 @@ for (const [width, height, rotated, title] of [
       chapters: [{ segment_index: 0, timeline_start_frame: 2, title }],
       segments: [{ timeline_start_frame: 0, source_start_frame: 0, source_end_frame: 10, framing: { scale: rotated ? 1.15 : 1 } }],
     };
-    await renderFinalMedia({ sourcePath, outputPath, plan, probe: await probeMedia(sourcePath), projectAssetsPath: join(root, "assets") });
+    const { treatments } = await renderFinalMedia({
+      sourcePath, outputPath, plan, probe: await probeMedia(sourcePath), projectAssetsPath: join(root, "assets"),
+    });
+    assert.deepEqual(treatments.skipped_chapter_indices, [], "a safe layout exists for this title");
     const text = await readFile(join(root, "assets", "chapter-01.txt"), "utf8");
     assert.equal(text.replaceAll("\n", " "), title, "scaling and wrapping must preserve the whole title");
     if (rotated) assert.equal(text.split("\n").length, 2, "the long portrait title needs a second line");

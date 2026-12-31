@@ -9,10 +9,10 @@ import { makeVerifiedJob, verifiedJobOptions } from "./verified-job-fixture.mjs"
 
 const json = async path => JSON.parse(await readFile(path, "utf8"));
 
-async function fixture(t, chapters = []) {
+async function fixture(t, chapters = [], size = "480x270") {
   const { root, workspace: w } = await makeVerifiedJob(t, {
     project: "repair", words: [{ text: "Welcome.", start_s: 0.1, end_s: 1.8 }],
-    rate: "30", frames: 60, duration: 2, captions: true, size: "480x270",
+    rate: "30", frames: 60, duration: 2, captions: true, size,
   });
   await writeJson(join(w.planPath, "editorial-plan.json"), {
     keep_ranges: [{ start_ms: 0, end_ms: 2000, phrase_ids: ["phrase-000001"] }],
@@ -137,15 +137,19 @@ test("manual subtitle changes survive review and unsupported issues stop immedia
   assert.equal(await sha256(join(f.validation, history.passes[0].report)), snapshot);
 });
 
-test("an externally changed preview cannot be replaced after interrupted review", verifiedJobOptions, async t => {
-  const f = await fixture(t, [{ start_ms: 0, title: "First" }, { start_ms: 800, title: "Second" }]);
+async function interruptReview(f) {
   const blocker = join(f.validation, "render-frames");
   await writeJson(blocker, {});
   await assert.rejects(f.resume(), /render-frames/u);
+  await rm(blocker);
+}
+
+test("an externally changed preview cannot be replaced after interrupted review", verifiedJobOptions, async t => {
+  const f = await fixture(t, [{ start_ms: 0, title: "First" }, { start_ms: 800, title: "Second" }]);
+  await interruptReview(f);
   // Append a valid, empty MP4 free box so the container stays playable.
   await writeFile(f.render, Buffer.from([0, 0, 0, 8, 102, 114, 101, 101]), { flag: "a" });
   const external = await sha256(f.render);
-  await rm(blocker);
   const delivery = await f.resume();
   const history = await json(f.history);
   assert.equal(await sha256(f.render), external);
@@ -153,6 +157,17 @@ test("an externally changed preview cannot be replaced after interrupted review"
   assert.ok(history.passes.every(p => !p.repair));
   assert.ok(history.unresolved.includes("overlay_overlap:24"));
   assert.match(delivery.warnings.join(" "), /render-review.json/u);
+});
+
+test("a portrait title that fits at a neighboring word break produces no skip warning", verifiedJobOptions, async t => {
+  const title = "Summer workshop for digital artists";
+  const f = await fixture(t, [{ start_ms: 0, title }], "160x288");
+  await f.resume();
+  const inventory = await json(join(f.w.outputPath, "delivery.json"));
+  assert.equal(inventory.treatments.preview.chapter_cards, 1);
+  assert.ok(!inventory.warnings?.some(warning => /chapter card/iu.test(warning)));
+  const { windows } = await json(f.review);
+  assert.equal(windows.find(w => w.anchor === 0).overlays[0].title, title);
 });
 
 test("an oversized preview title keeps its metadata and never triggers overlap repair, even on resume", verifiedJobOptions, async t => {
@@ -193,16 +208,36 @@ test("overlap repair trims up to the next visible card across an omitted chapter
   assert.ok(!windows.some(w => w.anchor === 12));
 });
 
+test("resume declines a repair that changes which chapter cards are visible", verifiedJobOptions, async t => {
+  const f = await fixture(t, [
+    { start_ms: 0, title: "First" }, { start_ms: 800, title: "Second" }, { start_ms: 1500, title: "Third" },
+  ]);
+  await interruptReview(f);
+  const original = await sha256(f.render);
+  const job = await json(f.w.manifestPath);
+  // Simulate a previous layout that omitted the third card. The staged render fits all three.
+  job.delivery.treatments.preview.chapter_cards = 2;
+  job.delivery.treatments.preview.skipped_chapter_indices = [2];
+  await writeJson(f.w.manifestPath, job);
+
+  const delivery = await f.resume();
+  const history = await json(f.history);
+  const repair = history.passes.find(pass => pass.repair?.type === "trim_chapter_cards")?.repair;
+  assert.equal(repair?.status, "declined");
+  assert.match(repair.reason, /change which chapter cards are visible/u);
+  assert.equal(await sha256(f.render), original);
+  assert.deepEqual(delivery.render_review.repairs, []);
+  assert.ok(history.unresolved.includes("overlay_overlap:24"));
+  assert.ok((await json(f.review)).findings.some(flag => flag.kind === "overlay_overlap"));
+});
+
 test("a legacy preview with no saved layout gets reviewed without changing the picture", verifiedJobOptions, async t => {
   const f = await fixture(t, [{ start_ms: 0, title: "First" }, { start_ms: 800, title: "Second" }]);
-  const blocker = join(f.validation, "render-frames");
-  await writeJson(blocker, {});
-  await assert.rejects(f.resume(), /render-frames/u);
+  await interruptReview(f);
   const original = await sha256(f.render);
   const job = await json(f.w.manifestPath);
   delete job.delivery.treatments;
   await writeJson(f.w.manifestPath, job);
-  await rm(blocker);
   const delivery = await f.resume();
   assert.equal(await sha256(f.render), original);
   assert.deepEqual(delivery.render_review.repairs, []);

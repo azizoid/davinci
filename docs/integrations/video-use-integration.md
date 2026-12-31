@@ -80,7 +80,7 @@ A retry compares input fingerprints with the last pass and reconciles an interru
 
 ### Preview title placement
 
-The [title layout](../../src/lib/preview-titles.mjs) measures the padded card with FFprobe on synthetic frames using the same `drawtext` geometry as the MP4 preview. It uses the dimensions after rotation, tries up to three font sizes down to a minimum of 12 px and can wrap once at a word boundary. The entire card must fit in the lower part of the picture with at least 5% clearance from every edge. Title text is literal, including percent signs.
+The [title layout](../../src/lib/preview-titles.mjs) measures the padded card with FFprobe on synthetic frames using the same `drawtext` geometry as the MP4 preview. It uses the dimensions after rotation and tries up to three font sizes down to a minimum of 12 px. If a single line does not fit, it tests up to five two-line layouts, starting at the word boundary nearest the middle. This covers every break in the planner’s usual two-to-six-word titles and limits the work for longer titles. The entire card must fit in the lower part of the picture with at least 5% clearance from every edge. Title text is literal, including percent signs.
 
 If no candidate fits, the preview omits the card. The delivery records its zero-based chapter index and a warning. The original chapters, timeline markers and SRT cues stay intact. [Review](../../src/lib/render-review.mjs) and [repair](../../src/lib/repair.mjs) use the saved selection before checking overlaps or shortening cards. For older previews without a saved selection, review flags overlaps and leaves the picture unchanged.
 

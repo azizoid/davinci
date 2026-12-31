@@ -36,13 +36,24 @@ async function fittingSize(path, width, height) {
   });
 }
 
-function titleLines(title) {
+// Five breaks cover every word boundary in the planner's two-to-six-word titles.
+const MAX_WORD_BREAKS = 5;
+
+function* titleLines(title) {
   const text = title.replaceAll(/\s+/gu, " ").trim();
-  const spaces = [...text.matchAll(/ /gu)].map(match => match.index);
-  if (!spaces.length) return [text];
+  yield text;
+
+  // The midpoint only orders the attempts. FFprobe decides which layout fits.
   const middle = text.length / 2;
-  const split = spaces.reduce((best, i) => Math.abs(i - middle) < Math.abs(best - middle) ? i : best);
-  return [text, `${text.slice(0, split)}\n${text.slice(split + 1)}`];
+  let left = text.lastIndexOf(" ", Math.floor(middle));
+  let right = text.indexOf(" ", Math.floor(middle) + 1);
+  for (let i = 0; i < MAX_WORD_BREAKS && (left >= 0 || right >= 0); i++) {
+    const useLeft = right < 0 || (left >= 0 && middle - left <= right - middle);
+    const split = useLeft ? left : right;
+    yield `${text.slice(0, split)}\n${text.slice(split + 1)}`;
+    if (useLeft) left = text.lastIndexOf(" ", left - 1);
+    else right = text.indexOf(" ", right + 1);
+  }
 }
 
 export async function layoutPreviewTitles(cards, directory, width, height) {
